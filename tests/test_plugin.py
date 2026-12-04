@@ -1,4 +1,6 @@
 import importlib.util
+import os
+import stat
 import sys
 import tempfile
 import types
@@ -116,6 +118,19 @@ class PluginTests(unittest.TestCase):
 
     def test_atomic_replace_failure(self):
         with patch.object(plugin.os, "replace", side_effect=OSError("Test failure")):
+            self.assertEqual(self.cap.execute(Context(self.path, "Bambu Lab A1"))[0], "error")
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertEqual(list(Path(self.temp.name).iterdir()), [self.path])
+
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits only")
+    def test_file_mode_preserved(self):
+        self.path.chmod(0o644)
+        status, _ = self.cap.execute(Context(self.path, "Bambu Lab A1"))
+        self.assertEqual(status, "success")
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o644)
+
+    def test_copymode_failure_leaves_file_unchanged(self):
+        with patch.object(plugin.shutil, "copymode", side_effect=OSError("Test failure")):
             self.assertEqual(self.cap.execute(Context(self.path, "Bambu Lab A1"))[0], "error")
         self.assertEqual(self.path.read_bytes(), self.original)
         self.assertEqual(list(Path(self.temp.name).iterdir()), [self.path])

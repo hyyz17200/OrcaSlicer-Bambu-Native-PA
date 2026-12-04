@@ -35,7 +35,7 @@ Local updates: if replacing an earlier local installation named `bambu_native_pa
 - Only runs at `psGCodePostProcess`; the preview before export may not reflect the rewritten command text.
 - Preserves K text, comments, line endings, and bare `M900 S`, `M900 C`, and `M900 R` commands.
 - Rejects unrecognized active M900 syntax (including compact or line-numbered variants), or zero matching commands. It is intentionally not an idempotent rewrite. Do not run it twice on the same G-code or combine it with the original post-processing script.
-- Writes only after validation, using a temporary file in the same folder and atomic replacement.
+- Writes only after validation, using a temporary file in the same folder and atomic replacement. The original file's permission bits are preserved.
 - No network access, subprocesses, or external Python dependencies.
 - Inspect new firmware/model combinations before use. This project is independent of Bambu Lab and OrcaSlicer.
 
