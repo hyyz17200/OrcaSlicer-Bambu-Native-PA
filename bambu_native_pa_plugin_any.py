@@ -5,7 +5,7 @@
 # name = "Bambu Native PA"
 # author = "hyyz17200"
 # description = "Overrides Bambu printer slot K: writes the filament K as native M900 K, aiming to match slot values (A1/P1 tested). Use K from Bambu Flow Dynamics Calibration. Disable for Orca PA tests."
-# version = "1.1.0"
+# version = "1.2.0"
 # ///
 #
 # NOTE: The block above is PEP 723 inline metadata read by OrcaSlicer.
