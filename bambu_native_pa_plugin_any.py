@@ -84,6 +84,7 @@ import os
 import re
 import orca
 import shutil
+import stat
 import tempfile
 import time
 
@@ -329,9 +330,15 @@ def rewrite_gcode(path, allowed):
     #   creates files with mode 0600 (owner-only) on Linux/macOS, and the
     #   replaced file would inherit that mode. shutil.copymode() therefore
     #   copies the original G-code's permission bits onto the temp file
-    #   before the replacement. (On Windows this only affects the read-only
-    #   flag.) Owner/group are not copied; the new file belongs to the user
-    #   running OrcaSlicer, which is normally the owner of the original.
+    #   before the replacement. Owner/group are not copied; the new file
+    #   belongs to the user running OrcaSlicer, which is normally the owner
+    #   of the original.
+    # - A read-only G-code file behaves differently per platform. On
+    #   Linux/macOS, replacement depends on the directory's permissions, so a
+    #   read-only (e.g. 0444) file is replaced and the new file keeps 0444.
+    #   On Windows, copymode() only copies the read-only attribute, and
+    #   os.replace() refuses a read-only target. The plugin then removes the
+    #   temp copy and reports that the file is read-only.
     # - The data is not fsync'ed: replacement is atomic for other readers,
     #   but not guaranteed durable across a sudden power loss.
     directory = os.path.dirname(os.path.abspath(path))
@@ -367,13 +374,26 @@ def rewrite_gcode(path, allowed):
     except Exception as e:
         if temp_path:
             try:
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
-            except Exception:
+                if os.name == "nt" and not (os.stat(temp_path).st_mode & stat.S_IWRITE):
+                    # copymode() may have copied the target's read-only attribute.
+                    os.chmod(temp_path, stat.S_IWRITE)
+                os.remove(temp_path)
+            except OSError:
                 pass
 
         # Any failure here happens before or inside os.replace(), which
         # either swaps the whole file or leaves the original in place.
+        if os.name == "nt" and isinstance(e, PermissionError):
+            try:
+                read_only = not (os.stat(path).st_mode & stat.S_IWRITE)
+            except OSError:
+                read_only = False
+            if read_only:
+                # The WinError names the temp copy, which no longer exists.
+                fail(
+                    "Unable to write modified G-code because the file is "
+                    f"read-only: {path}. The G-code was NOT modified."
+                )
         fail(f"Unable to write modified G-code: {e}. The G-code was NOT modified.")
 
     return matched_count

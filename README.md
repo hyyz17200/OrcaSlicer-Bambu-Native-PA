@@ -69,7 +69,7 @@ Local updates: if replacing an earlier local installation named `bambu_native_pa
 - Rewrites preserve an existing UTF-8 BOM, original line endings, and non-UTF-8 bytes such as GBK in custom comments.
 - Every error and skipped message states that the G-code was not modified.
 - Writes only after validation, using a temporary file in the same folder and atomic replacement. The original file's permission bits are preserved.
-- On Windows, a permission error during replacement triggers up to four retries at 50 ms intervals. If replacement still fails, the plugin reports the error and preserves the original file.
+- On Windows, a permission error during replacement triggers up to four retries at 50 ms intervals. If replacement still fails, the plugin reports the error and preserves the original file. A read-only G-code file cannot be replaced on Windows; the error says so.
 - No network access, subprocesses, or external Python dependencies.
 - Inspect new firmware/model combinations before use. This project is independent of Bambu Lab and OrcaSlicer.
 

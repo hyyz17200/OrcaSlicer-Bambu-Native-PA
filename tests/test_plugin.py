@@ -373,8 +373,20 @@ class PluginTests(unittest.TestCase):
             msg = self.assert_error_unmodified(Context(self.path, "Bambu Lab A1"), self.original)
         self.assertIn("Unable to write modified G-code", msg)
         self.assertIn(b"plate\\udcff.gcode", msg.encode("utf-8"))
+        self.assertNotIn("read-only", msg)
         self.assertEqual(replace.call_count, 5)
         self.assertEqual(sleep.call_args_list, [((0.05,), {})] * 4)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    @unittest.skipUnless(os.name == "nt", "Windows read-only file attribute")
+    def test_windows_readonly_file_leaves_no_temp_copy(self):
+        self.path.chmod(stat.S_IREAD)
+        ctx = Context(self.path, "Bambu Lab A1")
+        msg = self.assert_error_unmodified(ctx, self.original)
+        self.assertIn("Unable to write modified G-code because the file is "
+                      f"read-only: {self.path}.", msg)
+        self.assertNotIn(".bambu_native_pa_", msg)
+        self.assertFalse(self.path.stat().st_mode & stat.S_IWRITE)
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
 
     @unittest.skipIf(os.name == "nt", "POSIX permission bits only")
