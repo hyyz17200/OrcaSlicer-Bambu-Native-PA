@@ -4,7 +4,7 @@
 # [tool.orcaslicer.plugin]
 # name = "Bambu Native PA"
 # author = "hyyz17200"
-# description = "Rewrites Orca's fixed PA to native Bambu M900 K (A1/P1 tested). Use K from Bambu Flow Dynamics Calibration. Disable for Orca PA tests."
+# description = "Overrides Bambu printer slot K: writes the filament K as native M900 K, aiming to match slot values (A1/P1 tested). Use K from Bambu Flow Dynamics Calibration. Disable for Orca PA tests."
 # version = "1.1.0"
 # ///
 #
@@ -27,6 +27,18 @@
 # OrcaSlicer project.
 
 """Bambu Native PA - OrcaSlicer slicing pipeline plugin.
+
+Purpose
+-------
+Bambu Lab printers apply the K stored for each filament slot; Bambu Studio
+writes no K into the G-code for them. OrcaSlicer can write a filament's K,
+but its command (L1000 M10) switches the firmware to a linear PA model with a
+single static K. This plugin turns it into the native M900 K command, which
+the firmware applies with its own PA model, as it does for a slot value. A K
+entered in Orca's filament preset then overrides the slot K for the print;
+the design goal is that it behaves like the same K set on the printer.
+Filaments with PA disabled get no PA
+command and keep the printer's slot K, as with Bambu Studio.
 
 What it does
 ------------
@@ -582,6 +594,12 @@ _pending = []
 # the next SliceStarted, since a selection change can arrive before the
 # worker records its result. Even a nameless toast could then be mistaken
 # for a result of the newly selected plate.
+#
+# This is a safeguard only: in OrcaSlicer 2.5.3 the UI does not let the user
+# select another plate or create, open or close a project while a slice is
+# running (only cancelling is possible), so a job's notification is normally
+# never dropped here. The completion event does not name the plate, so the
+# plugin does not rely on that UI restriction.
 _plate_changed = [False]
 
 

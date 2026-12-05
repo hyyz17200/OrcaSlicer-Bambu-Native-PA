@@ -1,9 +1,17 @@
 # Bambu Native PA for OrcaSlicer
 
-A single-file slicing pipeline plugin that restores Bambu's native pressure advance command format in exported G-code.
+A single-file slicing pipeline plugin that writes each filament's K into the G-code as Bambu's native pressure advance command, overriding the K stored for the printer's filament slot.
 
 > [!IMPORTANT]
 > **Use a measured Bambu K for this plugin.** Run **Flow Dynamics Calibration** for your filament and printer from **Bambu Studio**, or read the K already measured for that filament from the **printer's filament panel** if your model displays it. Enter that number in OrcaSlicer's filament preset under **Pressure Advance**. Do not use a K obtained from Orca's PA Line, Pattern, or Tower test with this conversion. Flow Dynamics Calibration measures K. Flow Rate Calibration adjusts the extrusion multiplier. [Bambu Studio Flow Dynamics Calibration](https://wiki.bambulab.com/en/software/bambu-studio/calibration_pa)
+
+## Why this plugin
+
+On Bambu Lab printers, pressure advance is normally a printer-side setting. Bambu Studio hides the filament PA fields for Bambu printers and writes no K into the G-code; the printer applies the K stored for each filament slot (from Flow Dynamics Calibration or entered on the printer). The K cannot be set per print from the slicer.
+
+OrcaSlicer can write a filament's K into the G-code, but as `M900 K… L1000 M10`, which switches the firmware to a linear PA model with a single static K. That is not the flow-dependent PA model the printer uses for its slot values, so the same number does not behave the same way.
+
+This plugin rewrites Orca's command to the native `M900 K…`. The firmware then applies the K with its own PA model, as it does for a slot value. The design goal is that a K entered in Orca's filament preset behaves the same as the same K set on the printer's slot, while overriding that slot value for the print. Filaments with PA disabled in Orca get no PA command, so the printer keeps using its slot K, as with Bambu Studio.
 
 ## What it does
 
@@ -47,7 +55,7 @@ If the plugin is left enabled, the test is still left unconverted in practice, a
 
 ## Notifications
 
-When a plate finishes slicing, the plugin reports its result as an OrcaSlicer notification that names the plate. If you select another plate or open, create or close a project while the job is still running, that job's notification is not shown, because OrcaSlicer does not tell the plugin which plate the job sliced. OrcaSlicer sets the colour from the notification level; a plugin cannot choose its own colour.
+When a plate finishes slicing, the plugin reports its result as an OrcaSlicer notification that names the plate. OrcaSlicer sets the colour from the notification level; a plugin cannot choose its own colour.
 
 | Colour | Result | Behaviour |
 |---|---|---|
@@ -55,7 +63,7 @@ When a plate finishes slicing, the plugin reports its result as an OrcaSlicer no
 | Orange | The result should be checked: the plate was skipped because an Orca PA command uses a K that no PA-enabled filament has, or lines resemble Orca's PA command in another format. If such lines appear next to exact commands, the exact commands are still converted and the lines are left unchanged. The first five lines are listed; click **More** to expand them. | Stays open until you close it |
 | None (OrcaSlicer error dialog) | Unsupported printer model, invalid PA settings, or the G-code could not be read or written | OrcaSlicer stops the operation and shows the error in its own dialog |
 
-Each result is shown once. With Bambu Lab presets, OrcaSlicer runs the plugin when the plate is sliced; exporting G-code, exporting a sliced 3MF, sending or printing reuses that G-code, so no further notification appears. A cancelled or failed slicing job shows no plugin notification. One rare exception remains: if OrcaSlicer cancels a slice by itself (for example after a setting change) just after the plugin ran, and you then export or send an already sliced plate without slicing again or changing plate or project, that job can show the cancelled run's result, because OrcaSlicer 2.5.3 does not tell plugins which job completed. The plugin cannot close a notification, so an orange notification stays open after you fix its cause until you close it.
+Each result is shown once. With Bambu Lab presets, OrcaSlicer runs the plugin when the plate is sliced; exporting G-code, exporting a sliced 3MF, sending or printing reuses that G-code, so no further notification appears. A cancelled or failed slicing job shows no plugin notification. One rare exception remains: if OrcaSlicer cancels a slice by itself (for example after a setting change) just after the plugin ran, and you then export or send an already sliced plate without slicing again, that job can show the cancelled run's result, because OrcaSlicer 2.5.3 does not tell plugins which job completed. The plugin cannot close a notification, so an orange notification stays open after you fix its cause until you close it.
 
 ## Compatibility
 
