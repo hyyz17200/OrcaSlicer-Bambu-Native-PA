@@ -15,6 +15,10 @@ class Result:
         return ("success", message)
 
     @staticmethod
+    def skipped(message=""):
+        return ("skipped", message)
+
+    @staticmethod
     def failure(status, message):
         return (status, message)
 
@@ -39,20 +43,24 @@ with patch.dict(sys.modules, {"orca": FAKE_ORCA}):
 
 
 class Context:
-    def __init__(self, path, model, step=POST_PROCESS):
+    def __init__(self, path, model, step=POST_PROCESS, *, adaptive="0", enabled="1", k="0.054"):
         self.gcode_path = str(path)
         self.model = model
         self.step = step
+        self.adaptive = adaptive
+        self.enabled = enabled
+        self.k = k
 
     def config_value(self, key):
-        if key != "printer_model":
-            raise AssertionError(f"Unexpected config key: {key}")
-        return self.model
+        return {"printer_model": self.model, "adaptive_pressure_advance": self.adaptive,
+                "enable_pressure_advance": self.enabled, "pressure_advance": self.k}[key]
 
 
 class PluginTests(unittest.TestCase):
-    original = b"G90\r\nM900 S\r\nM900 K0.054 L1000 M10 ; PA\nM900 C\nM900 R\r;M900 K9\nM900 K2.5e-2 L1000 M10"
-    converted = b"G90\r\nM900 S\r\nM900 K0.054 ; PA\nM900 C\nM900 R\r;M900 K9\nM900 K2.5e-2"
+    comment = b"; Override pressure advance value"
+    original = (b"G90\r\nM900 S\r\nM900 K0.054 L1000 M10 " + comment +
+                b"\nM900 C\nM900 R\r;M900 K9\nM900 K5.4e-2 L1000 M10\t" + comment)
+    converted = original.replace(b" L1000 M10", b"")
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -96,19 +104,104 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.cap.execute(ctx)[0], "success")
         self.assertEqual(self.path.read_bytes(), self.original)
 
-    def test_unexpected_m900_is_fail_closed(self):
-        for command in (b"M900 K0.02", b"M900 K0.02 L999 M10", b"M900K0.02", b"N12 M900 K0.02", b"N12M0900K0.02"):
-            with self.subTest(command=command):
-                data = self.original + b"\n" + command + b"\n"
-                self.path.write_bytes(data)
-                self.assertEqual(self.cap.execute(Context(self.path, "Bambu Lab A1"))[0], "error")
-                self.assertEqual(self.path.read_bytes(), data)
+    def test_adaptive_pa_skips_before_reading_the_file(self):
+        for adaptive, enabled in (("1", "1"), ("0,1", "1,1"),
+                                  ("1", "0,1"), ("0,0,1", "1,0")):
+            with self.subTest(adaptive=adaptive, enabled=enabled):
+                ctx = Context(self.path, "Bambu Lab A1 mini", adaptive=adaptive, enabled=enabled)
+                with patch.object(plugin, "rewrite_gcode") as rewrite:
+                    status, msg = self.cap.execute(ctx)
+                    rewrite.assert_not_called()
+                self.assertEqual(status, "skipped")
+                self.assertIn("Adaptive PA", msg)
+                self.assertEqual(self.path.read_bytes(), self.original)
 
-    def test_no_match_fails_without_changes(self):
+    def test_adaptive_and_pa_must_be_enabled_on_the_same_slot(self):
+        ctx = Context(self.path, "Bambu Lab A1", adaptive="0,1", enabled="1,0")
+        self.assertEqual(self.cap.execute(ctx)[0], "success")
+        self.assertEqual(self.path.read_bytes(), self.converted)
+
+    def test_invalid_adaptive_config_fails_before_rewrite(self):
+        for adaptive, enabled in ((None, "1"), ("", "1"), ("0,bad", "1"), ("1", None)):
+            with self.subTest(adaptive=adaptive, enabled=enabled):
+                ctx = Context(self.path, "Bambu Lab A1", adaptive=adaptive, enabled=enabled)
+                with patch.object(plugin, "rewrite_gcode") as rewrite:
+                    status, msg = self.cap.execute(ctx)
+                    rewrite.assert_not_called()
+                self.assertEqual(status, "error")
+                self.assertIn("NOT modified", msg)
+
+    def test_other_m900_commands_pass_through_even_with_matching_k(self):
+        other = b"\r\n".join((
+            b"M900 K0.054", b"M900 K0.0 L1000.0 M1.0", b"M900 L1000.0 M1.0",
+            b"M900 K0.054 L999 M10 " + self.comment,
+            b"M900 K0.054 L1000 M10", b"M900 K0.054 L1000 M10 ; custom",
+            b"M900 K0.054 L1000 M10 " + self.comment + b" (custom)",
+            b";M900 K0.054 L1000 M10 " + self.comment,
+            b"N12 M900 K0.054 L1000 M10 " + self.comment,
+        )) + b"\r\n"
+        self.path.write_bytes(other + self.original)
+        ctx = Context(self.path, "Bambu Lab X1 Carbon")
+        self.assertEqual(self.cap.execute(ctx)[0], "success")
+        self.assertEqual(self.path.read_bytes(), other + self.converted)
+        with patch.object(plugin.os, "replace") as replace:
+            self.assertEqual(self.cap.execute(ctx)[0], "skipped")
+            replace.assert_not_called()
+
+    def test_config_precision_enabled_values_and_bom(self):
+        first = b"\xef\xbb\xbf\tM900  K0.05432\tL1000  M10  " + self.comment + b"\r\n"
+        other = (b"M900 K0.054321 L1000 M10 " + self.comment + b"\r" +
+                 b"M900 K0.033 L1000 M10 " + self.comment)
+        self.path.write_bytes(first + other)
+        ctx = Context(self.path, "Bambu Lab A1", enabled="1,0", k="0.054321,0.033")
+        self.assertEqual(self.cap.execute(ctx)[0], "success")
+        self.assertEqual(self.path.read_bytes(), first.replace(b"\tL1000  M10", b"") + other)
+
+    def test_invalid_fixed_k_fails_without_writes(self):
+        for k in (None, "no-value", "NaN", "inf", "-1"):
+            with self.subTest(k=k):
+                self.assertEqual(self.cap.execute(Context(self.path, "Bambu Lab A1", k=k))[0], "error")
+                self.assertEqual(self.path.read_bytes(), self.original)
+
+    def test_no_match_skips_without_changes(self):
         data = b"G90\n;M900 K0.054 L1000 M10\nM900 S\n"
         self.path.write_bytes(data)
-        self.assertEqual(self.cap.execute(Context(self.path, "Bambu Lab A1"))[0], "error")
+        with patch.object(plugin.tempfile, "NamedTemporaryFile") as create_temp:
+            status, message = self.cap.execute(Context(self.path, "Bambu Lab A1"))
+            self.assertEqual(status, "skipped")
+            self.assertIn("0 matching", message)
+            create_temp.assert_not_called()
         self.assertEqual(self.path.read_bytes(), data)
+
+    def test_pattern_marker_skips_whole_plate_before_writing(self):
+        # Even a late marker takes precedence over a pending rewrite or error.
+        data = (b"M900 K0.054 L1000 M10 " + self.comment + b"\r\nM900 K0.040\n"
+                b"; start pressure advance pattern for layer\r\n"
+                b"M900 K0.02 L1000 M10\n; end pressure advance pattern for layer")
+        self.path.write_bytes(data)
+        with patch.object(plugin.tempfile, "NamedTemporaryFile") as create_temp:
+            status, msg = self.cap.execute(Context(self.path, "Bambu Lab X1 Carbon"))
+            create_temp.assert_not_called()
+        self.assertEqual(status, "skipped")
+        self.assertIn("PA Pattern", msg)
+        self.assertEqual(self.path.read_bytes(), data)
+
+    def test_either_standalone_pattern_marker_suffices(self):
+        for marker in (b"; start pressure advance pattern for layer",
+                       b"; end pressure advance pattern for layer"):
+            with self.subTest(marker=marker):
+                data = b"\xef\xbb\xbf\t" + marker + b" \rG90"
+                self.path.write_bytes(data)
+                self.assertEqual(self.cap.execute(Context(self.path, "Bambu Lab A1"))[0], "skipped")
+                self.assertEqual(self.path.read_bytes(), data)
+
+    def test_mention_of_pattern_in_ordinary_gcode_does_not_skip(self):
+        mentions = (b"; example: ; start pressure advance pattern for layer\n"
+                    b"G90 ; end pressure advance pattern for layer\n"
+                    b"; start pressure advance pattern for layer 1\n")
+        self.path.write_bytes(mentions + self.original)
+        self.assertEqual(self.cap.execute(Context(self.path, "Bambu Lab A1"))[0], "success")
+        self.assertEqual(self.path.read_bytes(), mentions + self.converted)
 
     def test_missing_gcode_path(self):
         ctx = Context(self.path, "Bambu Lab A1")

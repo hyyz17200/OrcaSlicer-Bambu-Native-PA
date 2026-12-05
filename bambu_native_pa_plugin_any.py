@@ -4,7 +4,7 @@
 # [tool.orcaslicer.plugin]
 # name = "Bambu Native PA"
 # author = "hyyz17200"
-# description = "Converts Orca Bambu PA commands to native M900 K commands. Bambu Lab presets only. Tested on A1 and P1 printers; other models unverified."
+# description = "Converts fixed PA to native M900 K on Bambu presets (A1/P1 tested). Use K from Bambu Studio Flow Dynamics Calibration or the printer's filament panel. Orca PA test values are unsuitable. Skips Adaptive PA and marked Pattern tests. Disable for Line/Tower."
 # version = "1.1.0"
 # ///
 #
@@ -34,10 +34,23 @@ For Bambu Lab printer presets, OrcaSlicer writes pressure advance as::
 
     M900 K0.054 L1000 M10 ; Override pressure advance value
 
-This plugin rewrites every such line in the exported G-code to the shorter
+For regular prints the plugin rewrites these lines to the shorter
 native Bambu form, keeping the K value text and any comment unchanged::
 
     M900 K0.054 ; Override pressure advance value
+
+Use the measured K from a Flow Dynamics Calibration run initiated in Bambu
+Studio, or read the measured K for this filament on the printer's filament
+panel if the model displays it. Enter that K in Orca's filament preset.
+Orca PA calibration results belong to Orca's PA workflow.
+
+Adaptive PA and Orca PA calibration
+-----------------------------------
+If any configured filament has both PA and Adaptive PA enabled, the plugin
+skips the entire plate before opening the G-code.
+Either standalone PA Pattern layer marker causes the plugin to skip the
+entire file. Line and Tower use the ordinary PA writer and expose no
+reliable task identifier to this hook. Disable the plugin for those tests.
 
 What it does NOT do
 -------------------
@@ -47,17 +60,13 @@ What it does NOT do
   are not guaranteed to give the same result.
 * It does not detect the physical printer the file is sent to. It only
   checks the printer model of the preset used for slicing.
-* It is NOT idempotent. Running it twice on the same file fails on the
-  second run (the already-converted "M900 K..." lines are treated as
-  unexpected M900 syntax). Do not combine it with another script or plugin
-  that performs the same rewrite.
 
-Safety model ("fail closed")
-----------------------------
-Any doubt aborts the rewrite and reports an error, leaving the G-code file
-byte-for-byte unchanged. This includes: non-Bambu or unknown printer model,
-unreadable file, unrecognised active M900 syntax, or zero matching PA
-commands. The file is only replaced after every check has passed.
+Command selection
+-----------------
+Only the full Orca command with its standard override comment and an enabled
+filament's fixed K qualifies. Zero matches skip the plate, including on a
+second run. Template or calibration lines identical to the writer's output
+can also qualify. The export hook provides no per-line source information.
 
 Runtime
 -------
@@ -66,6 +75,8 @@ No network access and no subprocesses. The ``orca`` module is provided by
 OrcaSlicer at runtime and is not installable from PyPI; tests use a fake.
 """
 
+from decimal import Decimal, InvalidOperation
+import math
 import os
 import re
 import orca
@@ -73,67 +84,33 @@ import shutil
 import tempfile
 
 
+# In the maintainer's prints, a K obtained with Bambu Studio flow dynamics
+# calibration (manual lines or sensor-based calibration on supported hardware)
+# gave consistent compensation across the tested flows and accelerations in
+# Bambu Studio. Reusing that K in Orca's fixed linear mode did not.
+# The maintainer interprets native K as one filament calibration input to a
+# nonlinear compensation model in the firmware. The internal fit is unknown.
+# Orca Adaptive PA instead interpolates user measurements in the slicer.
+# Preserve the calibrated number and change only the command that carries it.
+#
 # Orca current Bambu PA format:
 # M900 K0.025 L1000 M10 ; Override pressure advance value
 #
-# Deliberately strict:
-# If Orca changes the command format in a future version,
-# this script should FAIL instead of silently doing the wrong thing.
-#
-# Pattern notes (matched against one line with its line ending removed):
-# - indent:   leading whitespace, re-emitted unchanged.
-# - k:        the K number exactly as written, including sign, decimals and
-#             exponent forms such as "2.5e-2". It is never parsed as a float,
-#             so formatting and precision are preserved byte-for-byte.
-# - L1000 and M10 must be these exact literals. A different L/M value means
-#   Orca's output has changed and the line is rejected (see ANY_M900_PATTERN)
-#   rather than guessed at.
-# - trailing: optional whitespace plus an inline "; comment", re-emitted.
-# - IGNORECASE also accepts lowercase "m900 k... l1000 m10".
+# GCodeWriter::set_pressure_advance() emits this suffix and English comment.
+# A rare false match is a template requesting linear PA with this same command,
+# an enabled K and Orca's exact comment. The export hook cannot identify its author.
+# Capture only the bytes to remove so the K spelling and spacing survive.
 PA_PATTERN = re.compile(
-    r'^'
-    r'(?P<indent>\s*)'
-    r'M900\s+'
-    r'K(?P<k>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)'
-    r'\s+L1000'
-    r'\s+M10'
-    r'(?P<trailing>\s*(?:;.*)?)'
-    r'$',
-    re.IGNORECASE
+    r"[ \t]*M900[ \t]+K(?P<k>[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)"
+    r"(?P<suffix>[ \t]+L1000[ \t]+M10)[ \t]*; Override pressure advance value[ \t]*"
 )
 
-# Known native Bambu M900 commands that must be left untouched.
-# Only the bare forms "M900 S", "M900 C" and "M900 R" (optionally followed by
-# a comment) are whitelisted; they can come from Bambu Lab's own machine
-# G-code in the printer preset.
-#
-# On Bambu firmware these bare forms appear to control the printer's PA
-# calibration state. Based on observed behaviour only (NOT confirmed by any
-# official documentation), the letters are believed to mean:
-#   S = Save, C = Clear, R = Restore
-# This plugin does not rely on that interpretation; it only passes these
-# lines through unchanged. Any of these letters followed by a value
-# (e.g. "M900 S1") is NOT whitelisted and will abort the rewrite as
-# unexpected syntax.
-NATIVE_M900_PATTERN = re.compile(
-    r'^\s*M900\s+(?:S|C|R)\s*(?:;.*)?$',
-    re.IGNORECASE
-)
-
-# Also detect unexpected compact or line-numbered M900 commands.
-# They are rejected, not rewritten, because their syntax is not verified.
-#
-# This is the catch-all safety net, checked only after PA_PATTERN and
-# NATIVE_M900_PATTERN did not match. It catches:
-# - optional line numbers:   "N123 M900 ..."
-# - zero-padded codes:       "M0900 ..."
-# - any other parameters:    "M900 K0.02" (already converted, i.e. a second
-#                            run), "M900 K0.02 L1000 M20", "M900K0.02", ...
-# "(?!\d)" prevents false positives on unrelated codes such as M9000.
-ANY_M900_PATTERN = re.compile(
-    r'^\s*(?:N\d+\s*)?M0*900(?!\d)',
-    re.IGNORECASE
-)
+# CalibPressureAdvancePattern::generate_custom_gcodes() writes these comments
+# on their own lines. Either boundary identifies a plate to leave untouched.
+PA_PATTERN_MARKERS = {
+    "; start pressure advance pattern for layer",
+    "; end pressure advance pattern for layer",
+}
 
 
 class NativePAError(RuntimeError):
@@ -192,16 +169,50 @@ def require_bambu_printer(ctx):
     return model
 
 
-def rewrite_gcode(path):
-    """Rewrite Orca Bambu PA commands in the G-code file at ``path``.
+def config_items(ctx, key):
+    """Read one resolved Orca numeric or boolean vector."""
+    try:
+        value = ctx.config_value(key)
+    except Exception as exc:
+        fail(f"Unable to read {key}: {exc}. The G-code was NOT modified.")
+    if not isinstance(value, str) or not value.strip():
+        fail(f"Missing {key} in the slice config. The G-code was NOT modified.")
+    return [item.strip() for item in value.split(",")]
 
-    Returns the number of converted lines. Raises NativePAError (via fail())
-    without touching the file if anything unexpected is found.
 
-    Processing is two-phase: the whole file is read and transformed in
-    memory, validated, and only then written back atomically. Memory use is
-    therefore proportional to the G-code size.
-    """
+def read_pa_flags(ctx, key):
+    flags = config_items(ctx, key)
+    if any(item not in ("0", "1") for item in flags):
+        fail(f"Invalid {key} in the slice config. The G-code was NOT modified.")
+    return [item == "1" for item in flags]
+
+
+def slot_value(values, index):
+    # ConfigOptionVector::get_at() uses its first entry past the end.
+    return values[index] if index < len(values) else values[0]
+
+
+def enabled_k_values(ctx, enabled):
+    # Slots sharing a K need the same suffix removed. Keeping K and command
+    # order intact makes tracking the active slot during the rewrite unnecessary.
+    values = config_items(ctx, "pressure_advance")
+    allowed = set()
+    for i in range(max(len(values), len(enabled))):
+        if slot_value(enabled, i):
+            try:
+                k = float(slot_value(values, i))
+            except ValueError:
+                fail("Invalid pressure_advance in the slice config. The G-code was NOT modified.")
+            if not math.isfinite(k) or k < 0:
+                fail("Invalid pressure_advance in the slice config. The G-code was NOT modified.")
+            # Match the writer's std::setprecision(4) with defaultfloat.
+            # Round the setting once. The command itself must equal that value.
+            allowed.add(Decimal(format(k, ".4g")))
+    return allowed
+
+
+def rewrite_gcode(path, allowed):
+    """Return the rewrite count, or None when an Orca Pattern marker is found."""
     if not os.path.isfile(path):
         fail(f"G-code file does not exist: {path}")
 
@@ -216,116 +227,25 @@ def rewrite_gcode(path):
     except Exception as e:
         fail(f"Unable to read G-code: {e}")
 
-    output = []
     matched_count = 0
-    abnormal_m900 = []
-
-    # The order of the checks below matters:
-    #   1. full-line comments      -> copied unchanged
-    #   2. PA_PATTERN              -> rewritten
-    #   3. NATIVE_M900_PATTERN     -> copied unchanged
-    #   4. ANY_M900_PATTERN        -> recorded as abnormal (aborts later)
-    #   5. everything else         -> copied unchanged
-    # Abnormal lines are collected rather than failing immediately so the
-    # error message can list all of them at once.
-    for line_number, line in enumerate(lines, start=1):
-
-        # Preserve original LF / CRLF exactly.
-        if line.endswith("\r\n"):
-            content = line[:-2]
-            newline = "\r\n"
-        elif line.endswith("\n"):
-            content = line[:-1]
-            newline = "\n"
-        elif line.endswith("\r"):
-            content = line[:-1]
-            newline = "\r"
-        else:
-            content = line
-            newline = ""
-
-        # Ignore commented-out G-code such as:
-        # ;M900 K...
-        # Only lines that START with ";" (after whitespace) are skipped.
-        # Inline comments after a command are handled by the patterns.
-        stripped = content.lstrip()
-        if stripped.startswith(";"):
-            output.append(line)
-            continue
-
-        # Target Orca Bambu linear-PA command.
-        m = PA_PATTERN.match(content)
-
-        if m:
-            matched_count += 1
-
-            # Keep K exactly as Orca generated it.
-            # Only remove "L1000 M10".
-            replacement = (
-                f"{m.group('indent')}"
-                f"M900 K{m.group('k')}"
-                f"{m.group('trailing')}"
-                f"{newline}"
-            )
-
-            output.append(replacement)
-            continue
-
-        # Known A1-native M900 commands are safe and untouched.
-        if NATIVE_M900_PATTERN.match(content):
-            output.append(line)
-            continue
-
-        # Any other active M900 is unexpected.
-        if ANY_M900_PATTERN.match(content):
-            abnormal_m900.append((line_number, content))
-            output.append(line)
-            continue
-
-        output.append(line)
-
-    # Abort before modifying the file if anything suspicious was found.
-    if abnormal_m900:
-        details = "\n".join(
-            f"  line {line_no}: {text}"
-            for line_no, text in abnormal_m900[:10]
-        )
-
-        if len(abnormal_m900) > 10:
-            details += f"\n  ... and {len(abnormal_m900) - 10} more"
-
-        fail(
-            "Unexpected M900 command(s) found.\n"
-            "The G-code was NOT modified.\n"
-            f"{details}"
-        )
-
-    # Zero matches is treated as an error, not a no-op: it usually means
-    # pressure advance is disabled in the filament preset, the file was
-    # already converted, or Orca changed its output format. In all cases
-    # the user should notice rather than print with unexpected PA.
-    if matched_count == 0:
-        fail(
-            "No Orca Bambu PA command matched.\n"
-            "Expected something like:\n"
-            "  M900 K0.025 L1000 M10\n"
-            "The G-code was NOT modified.\n"
-            "Check that Enable Pressure Advance is enabled, or that Orca "
-            "has not changed its Bambu PA output format."
-        )
-
-    # Final safety verification in memory.
-    # Defence in depth: by construction no Orca-format PA line should remain,
-    # but re-checking the output guards against future edits to the loop.
-    for line_number, line in enumerate(output, start=1):
+    for index, line in enumerate(lines):
         content = line.rstrip("\r\n")
+        start = 1 if index == 0 and content.startswith("\ufeff") else 0
+        if content[start:].strip() in PA_PATTERN_MARKERS:
+            return None
+        match = PA_PATTERN.fullmatch(content, start)
+        if match:
+            try:
+                k = Decimal(match["k"])
+            except InvalidOperation:
+                continue
+            if k in allowed:
+                left, right = match.span("suffix")
+                lines[index] = line[:left] + line[right:]
+                matched_count += 1
 
-        if PA_PATTERN.match(content):
-            fail(
-                f"Internal verification failed: linear PA command still "
-                f"exists at line {line_number}. "
-                "The G-code was NOT modified."
-            )
+    if matched_count == 0:
+        return 0
 
     # Atomic replacement:
     # write a temporary file first, then replace the original only after
@@ -364,7 +284,7 @@ def rewrite_gcode(path):
             delete=False
         ) as tmp:
             temp_path = tmp.name
-            tmp.writelines(output)
+            tmp.writelines(lines)
 
         # Keep the original file's permission bits (see notes above).
         shutil.copymode(path, temp_path)
@@ -408,14 +328,29 @@ class BambuNativePACapability(orca.slicing.SlicingPipelineCapabilityBase):
         # bug and is deliberately left to propagate to OrcaSlicer.
         try:
             model = require_bambu_printer(ctx)
+            enabled = read_pa_flags(ctx, "enable_pressure_advance")
+            adaptive = read_pa_flags(ctx, "adaptive_pressure_advance")
+            if any(slot_value(enabled, i) and slot_value(adaptive, i)
+                   for i in range(max(len(enabled), len(adaptive)))):
+                return orca.ExecutionResult.skipped(
+                    f"Bambu Native PA ({model}): skipped plate because Adaptive PA is enabled."
+                )
             if not ctx.gcode_path:
                 fail("No G-code path was supplied by OrcaSlicer.")
-            count = rewrite_gcode(ctx.gcode_path)
+            if not any(enabled):
+                return orca.ExecutionResult.skipped(f"Bambu Native PA ({model}): PA disabled for all filaments.")
+            count = rewrite_gcode(ctx.gcode_path, enabled_k_values(ctx, enabled))
         except NativePAError as exc:
             return orca.ExecutionResult.failure(
                 orca.PluginResult.RecoverableError, str(exc)
             )
 
+        if count is None:
+            return orca.ExecutionResult.skipped(
+                f"Bambu Native PA ({model}): skipped Orca PA Pattern calibration."
+            )
+        if count == 0:
+            return orca.ExecutionResult.skipped(f"Bambu Native PA ({model}): 0 matching fixed PA commands.")
         return orca.ExecutionResult.success(
             f"Bambu Native PA ({model}): converted {count} command(s)."
         )
