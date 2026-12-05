@@ -272,11 +272,28 @@ class PluginTests(unittest.TestCase):
         ctx = Context(Path(self.temp.name) / "missing.gcode", "Bambu Lab A1")
         self.assertIn("does not exist", self.assert_error_unmodified(ctx, self.original))
 
+    def test_non_utf8_path_in_missing_file_message(self):
+        ctx = Context(self.path, "Bambu Lab A1")
+        ctx.gcode_path += "\udcff"
+        with patch.object(plugin.os.path, "isfile", return_value=False):
+            msg = self.assert_error_unmodified(ctx, self.original)
+        self.assertIn(b"plate.gcode\\udcff", msg.encode("utf-8"))
+
     def test_unreadable_gcode_file(self):
         ctx = Context(self.path, "Bambu Lab A1")
-        with patch.object(plugin, "open", side_effect=PermissionError("Test failure"), create=True):
+        error = PermissionError("Access denied: plate\udcff.gcode")
+        with patch.object(plugin, "open", side_effect=error, create=True):
             msg = self.assert_error_unmodified(ctx, self.original)
         self.assertIn("Unable to read G-code", msg)
+        self.assertIn(b"plate\\udcff.gcode", msg.encode("utf-8"))
+
+    def test_non_utf8_model_in_success_and_early_skip_messages(self):
+        for adaptive, expected in (("1", "skipped"), ("0", "success")):
+            with self.subTest(adaptive=adaptive):
+                ctx = Context(self.path, "Bambu Lab A1\udcff", adaptive=adaptive)
+                status, msg = self.cap.execute(ctx)
+                self.assertEqual(status, expected)
+                self.assertIn(b"Bambu Lab A1\\udcff", msg.encode("utf-8"))
 
     def test_non_utf8_byte_on_pa_line_prevents_match(self):
         data = b"M900 K0.054 L1000 M10 " + self.comment + b"\xff\n"
@@ -309,9 +326,56 @@ class PluginTests(unittest.TestCase):
                 self.assertEqual(self.path.read_bytes(), data)
 
     def test_atomic_replace_failure(self):
-        with patch.object(plugin.os, "replace", side_effect=OSError("Test failure")):
-            self.assert_error_unmodified(Context(self.path, "Bambu Lab A1"), self.original)
-        self.assertEqual(list(Path(self.temp.name).iterdir()), [self.path])
+        ctx = Context(self.path, "Bambu Lab A1")
+        for platform, error in (("nt", OSError("Test failure")), ("posix", PermissionError("Test failure"))):
+            with self.subTest(platform=platform):
+                with (
+                    patch.object(plugin.os, "name", platform),
+                    patch.object(plugin.os, "replace", side_effect=error) as replace,
+                    patch.object(plugin.time, "sleep") as sleep,
+                ):
+                    self.assert_error_unmodified(ctx, self.original)
+                    replace.assert_called_once()
+                    sleep.assert_not_called()
+                self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_windows_replace_retries_after_permission_error(self):
+        real_replace = os.replace
+        attempts = []
+
+        def replace_after_first_attempt(source, dest):
+            attempts.append((source, dest))
+            self.assertEqual(self.path.read_bytes(), self.original)
+            if len(attempts) == 1:
+                raise PermissionError("File in use")
+            real_replace(source, dest)
+
+        with (
+            patch.object(plugin.os, "name", "nt"),
+            patch.object(plugin.os, "replace", side_effect=replace_after_first_attempt),
+            patch.object(plugin.time, "sleep") as sleep,
+        ):
+            status, msg = self.cap.execute(Context(self.path, "Bambu Lab A1"))
+        self.assertEqual(status, "success", msg)
+        sleep.assert_called_once_with(0.05)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0], attempts[1])
+        self.assertEqual(self.path.read_bytes(), self.converted)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_windows_replace_stops_after_five_attempts(self):
+        error = PermissionError("Access denied: plate\udcff.gcode")
+        with (
+            patch.object(plugin.os, "name", "nt"),
+            patch.object(plugin.os, "replace", side_effect=error) as replace,
+            patch.object(plugin.time, "sleep") as sleep,
+        ):
+            msg = self.assert_error_unmodified(Context(self.path, "Bambu Lab A1"), self.original)
+        self.assertIn("Unable to write modified G-code", msg)
+        self.assertIn(b"plate\\udcff.gcode", msg.encode("utf-8"))
+        self.assertEqual(replace.call_count, 5)
+        self.assertEqual(sleep.call_args_list, [((0.05,), {})] * 4)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
 
     @unittest.skipIf(os.name == "nt", "POSIX permission bits only")
     def test_file_mode_preserved(self):

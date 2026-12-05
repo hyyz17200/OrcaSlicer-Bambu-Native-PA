@@ -85,6 +85,7 @@ import re
 import orca
 import shutil
 import tempfile
+import time
 
 
 # In the maintainer's prints, a K obtained with Bambu Studio flow dynamics
@@ -237,8 +238,7 @@ def format_lines(entries, limit=5):
     details = "\n".join(f"  line {line_no}: {text}" for line_no, text in entries[:limit])
     if len(entries) > limit:
         details += f"\n  ... and {len(entries) - limit} more"
-    # Escape preserved non-UTF-8 bytes in the message sent to Orca's C++ API.
-    return details.encode("utf-8", errors="backslashreplace").decode("utf-8")
+    return details
 
 
 def rewrite_gcode(path, allowed):
@@ -321,11 +321,10 @@ def rewrite_gcode(path, allowed):
     # - The temp file is created in the SAME directory as the G-code, because
     #   os.replace() is only atomic within one filesystem/volume.
     # - The temp file name starts with "." so it is hidden on POSIX systems;
-    #   it is deleted again if anything goes wrong.
+    #   cleanup is attempted if anything goes wrong.
     # - os.replace() overwrites the target on all platforms. On Windows it
     #   can fail if another process holds the G-code open without delete
-    #   sharing (e.g. antivirus scanning); the original is then left intact
-    #   and the error is reported.
+    #   sharing. Retry briefly before reporting the error.
     # - The plugin never intends to change file permissions. NamedTemporaryFile
     #   creates files with mode 0600 (owner-only) on Linux/macOS, and the
     #   replaced file would inherit that mode. shutil.copymode() therefore
@@ -355,7 +354,15 @@ def rewrite_gcode(path, allowed):
 
         # Keep the original file's permission bits (see notes above).
         shutil.copymode(path, temp_path)
-        os.replace(temp_path, path)
+        max_attempts = 5 if os.name == "nt" else 1
+        for attempt in range(1, max_attempts + 1):
+            try:
+                os.replace(temp_path, path)
+                break
+            except PermissionError:
+                if attempt == max_attempts:
+                    raise
+                time.sleep(0.05)
 
     except Exception as e:
         if temp_path:
@@ -391,6 +398,10 @@ class BambuNativePACapability(orca.slicing.SlicingPipelineCapabilityBase):
         if ctx.step != orca.slicing.Step.psGCodePostProcess:
             return orca.ExecutionResult.success()
 
+        def safe_message(message):
+            # Orca's C++ API requires UTF-8, including for paths and excerpts.
+            return message.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
         # Expected failures (NativePAError) are returned as a recoverable
         # error so OrcaSlicer can show the message to the user; the G-code is
         # guaranteed unmodified in that case. Any other exception indicates a
@@ -401,27 +412,24 @@ class BambuNativePACapability(orca.slicing.SlicingPipelineCapabilityBase):
             adaptive = read_pa_flags(ctx, "adaptive_pressure_advance")
             if any(slot_value(enabled, i) and slot_value(adaptive, i)
                    for i in range(max(len(enabled), len(adaptive)))):
-                return orca.ExecutionResult.skipped(
-                    f"Bambu Native PA ({model}): skipped plate because Adaptive PA is enabled. "
+                raise SkipPlate(
+                    "skipped plate because Adaptive PA is enabled. "
                     "The G-code was NOT modified."
                 )
             if not ctx.gcode_path:
                 fail("No G-code path was supplied by OrcaSlicer. The G-code was NOT modified.")
             if not any(enabled):
-                return orca.ExecutionResult.skipped(
-                    f"Bambu Native PA ({model}): PA disabled for all filaments. "
-                    "The G-code was NOT modified."
-                )
+                raise SkipPlate("PA disabled for all filaments. The G-code was NOT modified.")
             count = rewrite_gcode(ctx.gcode_path, enabled_k_values(ctx, enabled))
         except SkipPlate as exc:
-            return orca.ExecutionResult.skipped(f"Bambu Native PA ({model}): {exc}")
+            return orca.ExecutionResult.skipped(safe_message(f"Bambu Native PA ({model}): {exc}"))
         except NativePAError as exc:
             return orca.ExecutionResult.failure(
-                orca.PluginResult.RecoverableError, str(exc)
+                orca.PluginResult.RecoverableError, safe_message(str(exc))
             )
 
         return orca.ExecutionResult.success(
-            f"Bambu Native PA ({model}): converted {count} command(s)."
+            safe_message(f"Bambu Native PA ({model}): converted {count} command(s).")
         )
 
 
