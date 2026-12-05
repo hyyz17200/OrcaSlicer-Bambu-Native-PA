@@ -66,6 +66,7 @@ Local updates: if replacing an earlier local installation named `bambu_native_pa
 
 - Only runs at `psGCodePostProcess`; the preview before export may not reflect the rewritten command text.
 - All other lines, including machine-specific startup and calibration commands that differ from the writer's signature, pass through byte-for-byte. Zero matches, or any writer-format command with an unexpected K, give a skipped result without replacing the file. A second run on a converted file also skips. When nothing matches but some lines look like Orca's `M900 K… L1000 M10` command without its exact format (for example a changed comment), the skipped message lists them so a change in Orca's output is noticed.
+- Rewrites preserve an existing UTF-8 BOM, original line endings, and non-UTF-8 bytes such as GBK in custom comments.
 - Every error and skipped message states that the G-code was not modified.
 - Writes only after validation, using a temporary file in the same folder and atomic replacement. The original file's permission bits are preserved.
 - No network access, subprocesses, or external Python dependencies.

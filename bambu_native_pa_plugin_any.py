@@ -237,7 +237,8 @@ def format_lines(entries, limit=5):
     details = "\n".join(f"  line {line_no}: {text}" for line_no, text in entries[:limit])
     if len(entries) > limit:
         details += f"\n  ... and {len(entries) - limit} more"
-    return details
+    # Escape preserved non-UTF-8 bytes in the message sent to Orca's C++ API.
+    return details.encode("utf-8", errors="backslashreplace").decode("utf-8")
 
 
 def rewrite_gcode(path, allowed):
@@ -255,10 +256,10 @@ def rewrite_gcode(path, allowed):
     # newline="" disables universal-newline translation: readlines() still
     # splits on "\r\n", "\n" and "\r", but each line keeps its original
     # terminator so it can be written back unchanged.
-    # The file is decoded as UTF-8 (OrcaSlicer's output encoding). A file
-    # that is not valid UTF-8 fails here, before anything is modified.
+    # Use surrogateescape on both streams to round-trip legacy-encoded
+    # comments and other non-UTF-8 bytes. The PA signature is ASCII.
     try:
-        with open(path, "r", encoding="utf-8", newline="") as f:
+        with open(path, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
             lines = f.readlines()
     except Exception as e:
         fail(f"Unable to read G-code: {e}. The G-code was NOT modified.")
@@ -342,6 +343,7 @@ def rewrite_gcode(path, allowed):
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
+            errors="surrogateescape",
             newline="",
             dir=directory,
             prefix=".bambu_native_pa_",

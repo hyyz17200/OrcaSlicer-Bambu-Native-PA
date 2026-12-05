@@ -159,6 +159,27 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(),
                          first.replace(b"\tL1000  M10", b"") + rest.replace(b" L1000 M10", b""))
 
+    def test_comments_and_bom_round_trip(self):
+        command = b"M900 K0.054 L1000 M10 " + self.comment
+        bom = b"\xef\xbb\xbf"
+        utf8_comment = b"; \xe4\xb8\xad\xe6\x96\x87"
+        gbk_comment = b"; \xd6\xd0\xce\xc4"
+        cases = (
+            ("UTF-8", command + b"\r\n" + utf8_comment + b"\r", 1),
+            ("BOM and one command", bom + command, 1),
+            ("BOM and two commands", bom + command + b"\r\n" + command + b"\n", 2),
+            ("GBK", command + b"\r\n" + gbk_comment + b"\n", 1),
+            ("BOM, GBK and invalid byte", bom + command + b"\r" + gbk_comment + b"\n; \xff\r\n" + command, 2),
+        )
+        ctx = Context(self.path, "Bambu Lab A1")
+        for name, data, count in cases:
+            with self.subTest(name=name):
+                self.path.write_bytes(data)
+                status, msg = self.cap.execute(ctx)
+                self.assertEqual(status, "success", msg)
+                self.assertIn(f"converted {count} command(s)", msg)
+                self.assertEqual(self.path.read_bytes(), data.replace(b" L1000 M10", b""))
+
     def test_unexpected_k_skips_whole_plate(self):
         for extra in (b"M900 K0.0541 L1000 M10 ",   # more digits than the config K
                       b"M900 K0.033 L1000 M10 ",    # K of a filament with PA disabled
@@ -206,6 +227,7 @@ class PluginTests(unittest.TestCase):
         # Even a late marker takes precedence over a pending rewrite or error.
         data = (b"M900 K0.054 L1000 M10 " + self.comment + b"\r\nM900 K0.040\n"
                 b"M900 K0.03 L1000 M10 " + self.comment + b"\n"
+                b"; \xd6\xd0\xce\xc4\r"
                 b"; start pressure advance pattern for layer\r\n"
                 b"M900 K0.02 L1000 M10\n; end pressure advance pattern for layer")
         self.path.write_bytes(data)
@@ -251,10 +273,21 @@ class PluginTests(unittest.TestCase):
         self.assertIn("does not exist", self.assert_error_unmodified(ctx, self.original))
 
     def test_unreadable_gcode_file(self):
-        data = b"; \xb2\xe2\xca\xd4\n" + self.original
-        self.path.write_bytes(data)
-        msg = self.assert_error_unmodified(Context(self.path, "Bambu Lab A1"), data)
+        ctx = Context(self.path, "Bambu Lab A1")
+        with patch.object(plugin, "open", side_effect=PermissionError("Test failure"), create=True):
+            msg = self.assert_error_unmodified(ctx, self.original)
         self.assertIn("Unable to read G-code", msg)
+
+    def test_non_utf8_byte_on_pa_line_prevents_match(self):
+        data = b"M900 K0.054 L1000 M10 " + self.comment + b"\xff\n"
+        self.path.write_bytes(data)
+        with patch.object(plugin.tempfile, "NamedTemporaryFile") as create_temp:
+            status, msg = self.cap.execute(Context(self.path, "Bambu Lab A1"))
+            create_temp.assert_not_called()
+        self.assertEqual(status, "skipped")
+        self.assertIn("0 matching", msg)
+        self.assertIn(b"\\udcff", msg.encode("utf-8"))
+        self.assertEqual(self.path.read_bytes(), data)
 
     def test_near_miss_commands_are_reported_when_nothing_matches(self):
         near = (b"M900 K0.054 L1000 M10\n"
