@@ -105,27 +105,35 @@ import time
 # A rare false match is a template requesting linear PA with this same command,
 # an enabled K and Orca's exact comment. The export hook cannot identify its author.
 # Capture only the bytes to remove so the K spelling and spacing survive.
+# The G-code is scanned as raw bytes (see find_edits()); every pattern here is
+# ASCII, so non-UTF-8 bytes elsewhere in the file never need decoding.
 PA_PATTERN = re.compile(
-    r"[ \t]*M900[ \t]+K(?P<k>[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)"
-    r"(?P<suffix>[ \t]+L1000[ \t]+M10)[ \t]*; Override pressure advance value[ \t]*"
+    rb"[ \t]*M900[ \t]+K(?P<k>[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)"
+    rb"(?P<suffix>[ \t]+L1000[ \t]+M10)[ \t]*; Override pressure advance value[ \t]*"
 )
 
 # Diagnostics only, never used to rewrite: a line that starts like Orca's
 # command ("M900 K... L1000 M10") but is not an exact PA_PATTERN match, e.g.
 # with a different or missing comment. Reported when nothing was converted so
 # a change in Orca's output format is visible. Startup forms such as
-# "M900 K0.0 L1000.0 M1.0" do not count.
+# "M900 K0.0 L1000.0 M1.0" do not count. Case-insensitive for ASCII letters only.
 PA_NEAR_MISS_PATTERN = re.compile(
-    r"[ \t]*M900[ \t]+K[^ \t;]+[ \t]+L1000[ \t]+M10(?![0-9.])",
+    rb"[ \t]*M900[ \t]+K[^ \t;]+[ \t]+L1000[ \t]+M10(?![0-9.])",
     re.IGNORECASE,
 )
 
 # CalibPressureAdvancePattern::generate_custom_gcodes() writes these comments
 # on their own lines. Either boundary identifies a plate to leave untouched.
+# Compared after decoding and str.strip(), so Unicode whitespace around a
+# marker is ignored. PA_MARKER_NEEDLE only locates candidate lines.
 PA_PATTERN_MARKERS = {
     "; start pressure advance pattern for layer",
     "; end pressure advance pattern for layer",
 }
+PA_MARKER_NEEDLE = b"pressure advance pattern"
+
+UTF8_BOM = b"\xef\xbb\xbf"
+LINE_END = re.compile(rb"[\r\n]")
 
 
 class SkipPlate(Exception):
@@ -234,85 +242,188 @@ def enabled_k_values(ctx, enabled):
     return allowed
 
 
-def format_lines(entries, limit=5):
-    """Format (line_number, text) pairs for a user-facing message."""
-    details = "\n".join(f"  line {line_no}: {text}" for line_no, text in entries[:limit])
-    if len(entries) > limit:
-        details += f"\n  ... and {len(entries) - limit} more"
+def line_bounds(data, pos, floor):
+    """Return (start, end) of the line containing data[pos].
+
+    Lines end at "\\n", "\\r" or "\\r\\n"; end excludes the terminator. floor
+    is a position no candidate line starts before (0, or the end of the
+    previous line examined). Bounding the backward search by floor and
+    finding the nearest CR or LF in one forward search keeps the whole scan
+    linear for LF, CR, CRLF and mixed files. Searching for one terminator
+    first and then the other would rescan to the end of a file that never
+    uses the first one.
+    """
+    start = max(data.rfind(b"\n", floor, pos), data.rfind(b"\r", floor, pos)) + 1
+    start = max(start, floor)
+    match = LINE_END.search(data, pos)
+    return start, (match.start() if match else len(data))
+
+
+def line_number(data, line_start):
+    """1-based line number of the line starting at line_start.
+
+    Counts terminators the same way as line_bounds() (CRLF is one). Used
+    only for the few lines quoted in a skip message.
+    """
+    return (data.count(b"\n", 0, line_start) + data.count(b"\r", 0, line_start)
+            - data.count(b"\r\n", 0, line_start) + 1)
+
+
+def line_text(data, start, end):
+    # Message text only. surrogateescape keeps undecodable bytes visible;
+    # execute() escapes them before the message reaches Orca.
+    return data[start:end].decode("utf-8", errors="surrogateescape").strip()
+
+
+MESSAGE_LINE_LIMIT = 5
+
+
+class LineSample:
+    """Count matching lines but keep only the first few spans for a message.
+
+    A file can contain a huge number of matching lines; storing all of them
+    would add memory proportional to the match count for no benefit.
+    """
+
+    def __init__(self, limit=MESSAGE_LINE_LIMIT):
+        self.limit = limit
+        self.count = 0
+        self.spans = []
+
+    def add(self, start, end):
+        self.count += 1
+        if len(self.spans) < self.limit:
+            self.spans.append((start, end))
+
+
+def format_lines(data, sample):
+    """Format a LineSample for a user-facing message."""
+    details = "\n".join(
+        f"  line {line_number(data, start)}: {line_text(data, start, end)}"
+        for start, end in sample.spans
+    )
+    if sample.count > len(sample.spans):
+        details += f"\n  ... and {sample.count - len(sample.spans)} more"
     return details
+
+
+def find_edits(data, allowed):
+    """Return the (left, right) byte spans to delete, one per converted command.
+
+    `data` is the whole G-code file as bytes. Conversion is all-or-nothing:
+    SkipPlate is raised when an Orca PA Pattern marker is found, when any
+    writer-format command carries a K that is not an enabled fixed-PA value,
+    or when no command qualifies. Converting only some commands would leave
+    linear and native PA mixed in one print.
+
+    Only lines that can matter are examined: lines containing the Pattern
+    marker text, and lines containing "M900"/"m900". Every pattern needs one
+    of these, so skipping all other lines changes no result. Each line is
+    examined once.
+    """
+    bom = len(UTF8_BOM) if data.startswith(UTF8_BOM) else 0
+
+    # 1. Pattern markers take precedence over everything else, wherever
+    #    they appear in the file.
+    pos = floor = 0
+    while (pos := data.find(PA_MARKER_NEEDLE, pos)) != -1:
+        start, end = line_bounds(data, pos, floor)
+        if start == 0:
+            start = bom
+        if line_text(data, start, end) in PA_PATTERN_MARKERS:
+            raise SkipPlate("skipped Orca PA Pattern calibration. The G-code was NOT modified.")
+        pos = floor = end
+
+    # 2. Candidate PA lines. find(b"900") is much faster than a regex here;
+    #    the preceding-byte check drops feed rates such as "F9000".
+    edits = []
+    unexpected = LineSample()
+    near_misses = LineSample()
+    pos = floor = 0
+    while (pos := data.find(b"900", pos)) != -1:
+        if pos == 0 or data[pos - 1] not in b"Mm":
+            pos += 3
+            continue
+        start, end = line_bounds(data, pos, floor)
+        if start == 0:
+            start = bom
+        pos = floor = end
+        match = PA_PATTERN.fullmatch(data, start, end)
+        if not match:
+            if PA_NEAR_MISS_PATTERN.match(data, start, end):
+                near_misses.add(start, end)
+            continue
+        try:
+            k = Decimal(match["k"].decode("ascii"))
+        except InvalidOperation:
+            k = None
+        if k is not None and k in allowed:
+            # Once the plate is going to be skipped, the spans are not needed.
+            if not unexpected.count:
+                edits.append(match.span("suffix"))
+        else:
+            # E.g. Orca PA Line/Tower values, a K for a filament with PA
+            # disabled, or a K written with more digits than Orca uses.
+            unexpected.add(start, end)
+            edits.clear()
+
+    if unexpected.count:
+        raise SkipPlate(
+            f"skipped plate: {unexpected.count} Orca PA command(s) use a K that "
+            "is not set for any PA-enabled filament (e.g. an Orca PA Line or "
+            "Tower test). Converting only some commands would mix PA modes. "
+            "The G-code was NOT modified.\n"
+            f"{format_lines(data, unexpected)}"
+        )
+
+    if not edits:
+        if near_misses.count:
+            raise SkipPlate(
+                f"0 matching fixed PA commands, but {near_misses.count} line(s) "
+                "look like Orca's PA command without its exact format. Orca may "
+                "have changed its PA output; check before relying on this plugin. "
+                "The G-code was NOT modified.\n"
+                f"{format_lines(data, near_misses)}"
+            )
+        raise SkipPlate("0 matching fixed PA commands. The G-code was NOT modified.")
+
+    return edits
+
+
+def write_edited(out, data, edits):
+    """Write `data` to the binary stream `out` without the `edits` spans.
+
+    Unchanged ranges are written straight from a memoryview, so the edited
+    file is never assembled as a second copy in memory.
+    """
+    previous = 0
+    with memoryview(data) as view:
+        for left, right in edits:
+            out.write(view[previous:left])
+            previous = right
+        out.write(view[previous:])
 
 
 def rewrite_gcode(path, allowed):
     """Rewrite the file and return the number of converted commands (>= 1).
 
-    Conversion is all-or-nothing. SkipPlate is raised, without writing, when
-    an Orca PA Pattern marker is found, when any writer-format command
-    carries a K that is not an enabled fixed-PA value, or when no command
-    qualifies. Converting only some commands would leave linear and native
-    PA mixed in one print.
+    Raises SkipPlate (see find_edits()) or NativePAError without touching
+    the file. The file is read once as raw bytes: memory use is about the
+    size of the G-code plus one span per converted command (diagnostics keep
+    only a count and the first few lines). Every byte outside the removed
+    " L1000 M10" spans (BOM, line endings, non-UTF-8 comments) is written
+    back unchanged.
     """
     if not os.path.isfile(path):
         fail(f"G-code file does not exist: {path}. The G-code was NOT modified.")
 
-    # newline="" disables universal-newline translation: readlines() still
-    # splits on "\r\n", "\n" and "\r", but each line keeps its original
-    # terminator so it can be written back unchanged.
-    # Use surrogateescape on both streams to round-trip legacy-encoded
-    # comments and other non-UTF-8 bytes. The PA signature is ASCII.
     try:
-        with open(path, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
-            lines = f.readlines()
+        with open(path, "rb") as f:
+            data = f.read()
     except Exception as e:
         fail(f"Unable to read G-code: {e}. The G-code was NOT modified.")
 
-    matched_count = 0
-    unexpected = []
-    near_misses = []
-    for index, line in enumerate(lines):
-        content = line.rstrip("\r\n")
-        start = 1 if index == 0 and content.startswith("\ufeff") else 0
-        if content[start:].strip() in PA_PATTERN_MARKERS:
-            # Takes precedence over unexpected K values found earlier.
-            raise SkipPlate("skipped Orca PA Pattern calibration. The G-code was NOT modified.")
-        match = PA_PATTERN.fullmatch(content, start)
-        if not match:
-            if PA_NEAR_MISS_PATTERN.match(content, start):
-                near_misses.append((index + 1, content[start:].strip()))
-            continue
-        try:
-            k = Decimal(match["k"])
-        except InvalidOperation:
-            k = None
-        if k is not None and k in allowed:
-            # Only the in-memory copy changes; nothing is written unless
-            # the whole file passes.
-            left, right = match.span("suffix")
-            lines[index] = line[:left] + line[right:]
-            matched_count += 1
-        else:
-            # E.g. Orca PA Line/Tower values, a K for a filament with PA
-            # disabled, or a K written with more digits than Orca uses.
-            unexpected.append((index + 1, content[start:].strip()))
-
-    if unexpected:
-        raise SkipPlate(
-            f"skipped plate: {len(unexpected)} Orca PA command(s) use a K that "
-            "is not set for any PA-enabled filament (e.g. an Orca PA Line or "
-            "Tower test). Converting only some commands would mix PA modes. "
-            "The G-code was NOT modified.\n"
-            f"{format_lines(unexpected)}"
-        )
-
-    if matched_count == 0:
-        if near_misses:
-            raise SkipPlate(
-                f"0 matching fixed PA commands, but {len(near_misses)} line(s) "
-                "look like Orca's PA command without its exact format. Orca may "
-                "have changed its PA output; check before relying on this plugin. "
-                "The G-code was NOT modified.\n"
-                f"{format_lines(near_misses)}"
-            )
-        raise SkipPlate("0 matching fixed PA commands. The G-code was NOT modified.")
+    edits = find_edits(data, allowed)
 
     # Atomic replacement:
     # write a temporary file first, then replace the original only after
@@ -347,17 +458,14 @@ def rewrite_gcode(path, allowed):
 
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            errors="surrogateescape",
-            newline="",
+            mode="wb",
             dir=directory,
             prefix=".bambu_native_pa_",
             suffix=".tmp",
             delete=False
         ) as tmp:
             temp_path = tmp.name
-            tmp.writelines(lines)
+            write_edited(tmp, data, edits)
 
         # Keep the original file's permission bits (see notes above).
         shutil.copymode(path, temp_path)
@@ -396,7 +504,7 @@ def rewrite_gcode(path, allowed):
                 )
         fail(f"Unable to write modified G-code: {e}. The G-code was NOT modified.")
 
-    return matched_count
+    return len(edits)
 
 
 class BambuNativePACapability(orca.slicing.SlicingPipelineCapabilityBase):

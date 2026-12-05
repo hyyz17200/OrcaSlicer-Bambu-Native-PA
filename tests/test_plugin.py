@@ -1,12 +1,17 @@
 import importlib.util
+import io
 import json
 import os
+import random
+import re
 import stat
 import sys
 import tempfile
+import tracemalloc
 import types
 import unittest
 import zipfile
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from unittest.mock import patch
 
@@ -400,6 +405,195 @@ class PluginTests(unittest.TestCase):
         with patch.object(plugin.shutil, "copymode", side_effect=OSError("Test failure")):
             self.assert_error_unmodified(Context(self.path, "Bambu Lab A1"), self.original)
         self.assertEqual(list(Path(self.temp.name).iterdir()), [self.path])
+
+
+def reference_rewrite(data, allowed):
+    """The previous line-by-line implementation, kept as a test oracle.
+
+    Decodes the whole file, splits it with readlines(newline="") and checks
+    every line with str patterns. Returns ("ok", count, output_bytes) or
+    ("skip", message). find_edits() must give identical results, messages
+    included. Known, intended difference not exercised here: the near-miss
+    diagnostic now folds ASCII case only (e.g. not U+212A KELVIN SIGN).
+    """
+    pa = re.compile(
+        r"[ \t]*M900[ \t]+K(?P<k>[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)"
+        r"(?P<suffix>[ \t]+L1000[ \t]+M10)[ \t]*; Override pressure advance value[ \t]*")
+    near_pattern = re.compile(r"[ \t]*M900[ \t]+K[^ \t;]+[ \t]+L1000[ \t]+M10(?![0-9.])", re.IGNORECASE)
+    markers = {"; start pressure advance pattern for layer", "; end pressure advance pattern for layer"}
+
+    def details(entries):
+        text = "\n".join(f"  line {n}: {t}" for n, t in entries[:5])
+        if len(entries) > 5:
+            text += f"\n  ... and {len(entries) - 5} more"
+        return text
+
+    lines = io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors="surrogateescape",
+                             newline="").readlines()
+    count, unexpected, near = 0, [], []
+    for index, line in enumerate(lines):
+        content = line.rstrip("\r\n")
+        start = 1 if index == 0 and content.startswith("﻿") else 0
+        if content[start:].strip() in markers:
+            return ("skip", "skipped Orca PA Pattern calibration. The G-code was NOT modified.")
+        match = pa.fullmatch(content, start)
+        if not match:
+            if near_pattern.match(content, start):
+                near.append((index + 1, content[start:].strip()))
+            continue
+        try:
+            k = Decimal(match["k"])
+        except InvalidOperation:
+            k = None
+        if k is not None and k in allowed:
+            left, right = match.span("suffix")
+            lines[index] = line[:left] + line[right:]
+            count += 1
+        else:
+            unexpected.append((index + 1, content[start:].strip()))
+    if unexpected:
+        return ("skip",
+                f"skipped plate: {len(unexpected)} Orca PA command(s) use a K that "
+                "is not set for any PA-enabled filament (e.g. an Orca PA Line or "
+                "Tower test). Converting only some commands would mix PA modes. "
+                "The G-code was NOT modified.\n" + details(unexpected))
+    if count == 0:
+        if near:
+            return ("skip",
+                    f"0 matching fixed PA commands, but {len(near)} line(s) "
+                    "look like Orca's PA command without its exact format. Orca may "
+                    "have changed its PA output; check before relying on this plugin. "
+                    "The G-code was NOT modified.\n" + details(near))
+        return ("skip", "0 matching fixed PA commands. The G-code was NOT modified.")
+    return ("ok", count, "".join(lines).encode("utf-8", errors="surrogateescape"))
+
+
+def plugin_rewrite(data, allowed):
+    try:
+        edits = plugin.find_edits(data, allowed)
+    except plugin.SkipPlate as exc:
+        return ("skip", str(exc))
+    out = io.BytesIO()
+    plugin.write_edited(out, data, edits)
+    return ("ok", len(edits), out.getvalue())
+
+
+class ByteScannerTests(unittest.TestCase):
+    """find_edits() scans raw bytes and jumps between candidate lines."""
+
+    COMMENT = b" ; Override pressure advance value"
+    ALLOWED = {Decimal("0.054")}
+
+    def test_matches_reference_implementation(self):
+        c = self.COMMENT
+        pieces = (
+            b"G1 X1 Y2 F9000", b"G1 E0.0900", b"M9000", b"M900 S", b"M900 K0.0 L1000.0 M1.0",
+            b"M900 K0.054 L1000 M10" + c, b"M900 K0.0540 L1000 M10" + c,
+            b"\tM900  K5.4e-2 L1000  M10" + c + b" ", b"M900 K0.056 L1000 M10" + c,
+            b"M900 K0.054 L1000 M10", b"m900 k0.054 l1000 m10 ; x",
+            b"; M900 K0.054 L1000 M10" + c, b"N1 M900 K0.054 L1000 M10" + c,
+            b"M900 K0.054 L1000 M10 ; M900 K0.054 L1000 M10",          # two M900 on one line
+            b"M900 S ; M900 K0.054 L1000 M10" + c,
+            b"; start pressure advance pattern for layer", b"  ; end pressure advance pattern for layer ",
+            b"\xe3\x80\x80; end pressure advance pattern for layer",     # U+3000 ideographic space
+            b"; start pressure advance pattern for layer 2",              # mentions, not markers
+            b"G1 ; end pressure advance pattern for layer",
+        )
+        markers = (b"pattern for layer", b"pattern for layer ")
+        bytes_pool = [b for b in range(256) if b not in (10, 13)]
+        rng = random.Random(20261205)
+        seen = set()
+        for case in range(3000):
+            lines = [rng.choice(pieces) if rng.random() < 0.5
+                     else b"; " + bytes(rng.choice(bytes_pool) for _ in range(rng.randint(0, 8)))
+                     for _ in range(rng.randint(1, 15))]
+            if rng.random() < 0.8:  # keep most cases free of real markers
+                lines = [line for line in lines if not line.rstrip().endswith(markers)
+                         or line.startswith(b"G1")]
+            eol = rng.choice((b"\n", b"\r", b"\r\n", None))           # None: mixed, incl. no break
+            data = b"".join(line + (eol if eol is not None
+                                    else rng.choice((b"\n", b"\r", b"\r\n", b""))) for line in lines)
+            if rng.random() < 0.3:
+                data = b"\xef\xbb\xbf" + data
+            if rng.random() < 0.5:
+                data = data.rstrip(b"\r\n")                           # last line without a terminator
+            expected = reference_rewrite(data, self.ALLOWED)
+            seen.add(expected[0] if expected[0] == "ok" else expected[1].split(" ", 2)[1])
+            self.assertEqual(plugin_rewrite(data, self.ALLOWED), expected, f"case {case}: {data!r}")
+        self.assertEqual(seen, {"ok", "Orca", "plate:", "matching"})  # every outcome exercised
+
+    def test_line_numbers_with_cr_only_and_unterminated_last_line(self):
+        data = (b"G90\rM900 K0.054 L1000 M10" + self.COMMENT +
+                b"\rG1 F9000\rM900 K0.056 L1000 M10" + self.COMMENT)
+        status, msg = plugin_rewrite(data, self.ALLOWED)
+        self.assertEqual(status, "skip")
+        self.assertIn("line 4: M900 K0.056 L1000 M10 ; Override", msg)
+        status, count, out = plugin_rewrite(data.replace(b"K0.056", b"K0.054"), self.ALLOWED)
+        self.assertEqual((status, count), ("ok", 2))
+        self.assertEqual(out, data.replace(b"K0.056", b"K0.054").replace(b" L1000 M10", b""))
+
+    def test_near_miss_folds_ascii_case_only(self):
+        # Intended change from the str implementation: U+212A KELVIN SIGN no
+        # longer counts as "K" in the near-miss diagnostic.
+        kelvin = "M900 K0.054 L1000 M10 ; Override PA".encode("utf-8")
+        ascii_k = b"m900 k0.054 l1000 m10 ; override pa"
+        self.assertIn("line(s) look like", reference_rewrite(kelvin, self.ALLOWED)[1])
+        self.assertEqual(plugin_rewrite(kelvin, self.ALLOWED),
+                         ("skip", "0 matching fixed PA commands. The G-code was NOT modified."))
+        self.assertIn("1 line(s) look like", plugin_rewrite(ascii_k, self.ALLOWED)[1])
+
+    def test_diagnostics_keep_only_a_bounded_sample(self):
+        near = b"M900 K0.054 L1000 M10 ; Override PA\n" * 50000
+        unexpected = b"M900 K0.056 L1000 M10" + self.COMMENT + b"\n"
+        cases = (
+            (near, "50000 line(s) look like", "... and 49995 more"),
+            (unexpected * 50000, "50000 Orca PA command(s)", "... and 49995 more"),
+            # Matching commands before an unexpected K are not kept either.
+            (b"M900 K0.054 L1000 M10" + self.COMMENT + b"\n" + unexpected
+             + (b"M900 K0.054 L1000 M10" + self.COMMENT + b"\n") * 50000,
+             "1 Orca PA command(s)", "line 2: M900 K0.056"),
+        )
+        for data, count_text, detail_text in cases:
+            with self.subTest(count_text=count_text):
+                tracemalloc.start()
+                try:
+                    status, msg = plugin_rewrite(data, self.ALLOWED)
+                    peak = tracemalloc.get_traced_memory()[1]
+                finally:
+                    tracemalloc.stop()
+                self.assertEqual(status, "skip")
+                self.assertIn(count_text, msg)
+                self.assertIn(detail_text, msg)
+                self.assertLess(peak, 1 << 20)  # storing every hit needs several MiB
+
+    class CountingBytes(bytes):
+        """bytes that records how many bytes find()/rfind() examined."""
+
+        def find(self, sub, start=0, end=None):
+            stop = len(self) if end is None else end
+            result = super().find(sub, start, stop)
+            self.scanned += (result if result != -1 else stop) - start
+            return result
+
+        def rfind(self, sub, start=0, end=None):
+            stop = len(self) if end is None else end
+            result = super().rfind(sub, start, stop)
+            self.scanned += stop - (result if result != -1 else start)
+            return result
+
+    def test_scan_is_linear_for_lf_and_cr_files(self):
+        # Many candidate lines and no terminator of the other kind. Searching
+        # for "\n" and "\r" separately rescans to the end of the file for
+        # every candidate. Timing cannot catch that reliably (memchr is very
+        # fast), so count the bytes the searches examine instead.
+        block = [b"G1 X10.5 Y20.25 F9000"] * 9 + [b"M900 K0.054 L1000 M10" + self.COMMENT]
+        for eol in (b"\n", b"\r", b"\r\n"):
+            with self.subTest(eol=eol):
+                data = self.CountingBytes(eol.join(block * 2000) + eol)
+                data.scanned = 0
+                edits = plugin.find_edits(data, self.ALLOWED)
+                self.assertEqual(len(edits), 2000)
+                self.assertLess(data.scanned, 4 * len(data))
 
 
 SAMPLES = Path(__file__).resolve().parent / "3mf_sample"
