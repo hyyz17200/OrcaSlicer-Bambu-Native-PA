@@ -88,10 +88,11 @@ What it does NOT do
 Command selection
 -----------------
 Only the full Orca command with its standard override comment and an enabled
-filament's fixed K qualifies. Conversion is all-or-nothing: if any command
-in that exact writer format carries another K, the whole plate is skipped
-unchanged. Zero matches skip the plate, including on a second run. Template or calibration lines identical to the writer's output
-can also qualify. The export hook provides no per-line source information.
+filament's fixed K qualifies. The comparison ignores digits after the third
+decimal place. A K mismatch in any command in that exact writer format skips
+the whole plate. Zero matches skip the plate, including on a second run.
+Template or calibration lines identical to the writer's output can also
+qualify. The export hook provides no per-line source information.
 
 Runtime
 -------
@@ -100,7 +101,7 @@ No network access and no subprocesses. The ``orca`` module is provided by
 OrcaSlicer at runtime and is not installable from PyPI; tests use a fake.
 """
 
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
 import math
 import os
 import re
@@ -157,6 +158,7 @@ PA_MARKER_NEEDLE = b"pressure advance pattern"
 
 UTF8_BOM = b"\xef\xbb\xbf"
 LINE_END = re.compile(rb"[\r\n]")
+K_COMPARISON_STEP = Decimal("0.001")
 
 
 class SkipPlate(Exception):
@@ -253,6 +255,13 @@ def slot_value(values, index):
     return values[index] if index < len(values) else values[0]
 
 
+def comparison_k(k):
+    """Truncate fractional digits beyond the third decimal place."""
+    if k.as_tuple().exponent < -3:
+        return k.quantize(K_COMPARISON_STEP, rounding=ROUND_DOWN)
+    return k
+
+
 def enabled_k_values(ctx, enabled):
     # Slots sharing a K need the same suffix removed. Keeping K and command
     # order intact makes tracking the active slot during the rewrite unnecessary.
@@ -266,9 +275,10 @@ def enabled_k_values(ctx, enabled):
                 fail("Invalid pressure_advance in the slice config. The G-code was NOT modified.")
             if not math.isfinite(k) or k < 0:
                 fail("Invalid pressure_advance in the slice config. The G-code was NOT modified.")
-            # Match the writer's std::setprecision(4) with defaultfloat.
-            # Round the setting once. The command itself must equal that value.
-            allowed.add(Decimal(format(k, ".4g")))
+            # Model Orca's four-significant-digit writer, then ignore digits
+            # beyond the third decimal place in the comparison. Orca exposes
+            # a serialized config value that can lose precision before .4g.
+            allowed.add(comparison_k(Decimal(format(k, ".4g"))))
     return allowed
 
 
@@ -347,8 +357,9 @@ def find_edits(data, allowed):
 
     `data` is the whole G-code file as bytes. Conversion is all-or-nothing:
     SkipPlate is raised when an Orca PA Pattern marker is found, when any
-    writer-format command carries a K that is not an enabled fixed-PA value,
-    or when no command qualifies. Converting only some commands would leave
+    writer-format command carries a K that differs from all enabled fixed-PA
+    values at the comparison precision, or when no command qualifies.
+    Converting only some commands would leave
     linear and native PA mixed in one print. Messages state only the reason;
     execute() adds that the G-code was not modified.
 
@@ -393,15 +404,16 @@ def find_edits(data, allowed):
             continue
         try:
             k = Decimal(match["k"].decode("ascii"))
+            matches_k = k >= 0 and comparison_k(k) in allowed
         except InvalidOperation:
-            k = None
-        if k is not None and k in allowed:
+            matches_k = False
+        if matches_k:
             # Once the plate is going to be skipped, the spans are not needed.
             if not unexpected.count:
                 edits.append(match.span("suffix"))
         else:
             # E.g. Orca PA Line/Tower values, a K for a filament with PA
-            # disabled, or a K written with more digits than Orca uses.
+            # disabled.
             unexpected.add(start, end)
             edits.clear()
 

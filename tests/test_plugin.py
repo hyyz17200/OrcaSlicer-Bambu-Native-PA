@@ -12,7 +12,7 @@ import tracemalloc
 import types
 import unittest
 import zipfile
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from pathlib import Path
 from unittest.mock import patch
 
@@ -188,6 +188,20 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(),
                          first.replace(b"\tL1000  M10", b"") + rest.replace(b" L1000 M10", b""))
 
+    def test_fixed_k_comparison_ignores_digits_after_third_decimal(self):
+        cases = (
+            ("0.054325", b"0.05433"),  # Orca 2.5.3, A1 mini preset K=0.05432501
+            ("0.054", b"5.499e-2"),  # truncate rather than round the comparison
+            ("0.053999", b"0.054"),  # Orca rounds the writer output before comparison
+        )
+        for configured, emitted in cases:
+            with self.subTest(configured=configured, emitted=emitted):
+                data = b"M900 K" + emitted + b" L1000 M10 " + self.comment + b"\n"
+                self.path.write_bytes(data)
+                status, message = self.cap.execute(Context(self.path, "Bambu Lab A1", k=configured))
+                self.assertEqual(status, "success", message)
+                self.assertEqual(self.path.read_bytes(), data.replace(b" L1000 M10", b""))
+
     def test_comments_and_bom_round_trip(self):
         command = b"M900 K0.054 L1000 M10 " + self.comment
         bom = b"\xef\xbb\xbf"
@@ -210,7 +224,8 @@ class PluginTests(unittest.TestCase):
                 self.assertEqual(self.path.read_bytes(), data.replace(b" L1000 M10", b""))
 
     def test_unexpected_k_skips_whole_plate(self):
-        for extra in (b"M900 K0.0541 L1000 M10 ",   # more digits than the config K
+        for extra in (b"M900 K0.05399 L1000 M10 ",  # adjacent three-decimal value
+                      b"M900 K1.054 L1000 M10 ",   # different integer part
                       b"M900 K0.033 L1000 M10 ",    # K of a filament with PA disabled
                       b"M900 K0.056 L1000 M10 "):   # e.g. a Line/Tower test value
             with self.subTest(extra=extra):
@@ -661,7 +676,7 @@ class NotificationTests(unittest.TestCase):
 
 
 def reference_rewrite(data, allowed):
-    """The previous line-by-line implementation, kept as a test oracle.
+    """A line-by-line implementation kept as a test oracle.
 
     Decodes the whole file, splits it with readlines(newline="") and checks
     every line with str patterns. Returns ("ok", count, output_bytes,
@@ -698,9 +713,10 @@ def reference_rewrite(data, allowed):
             continue
         try:
             k = Decimal(match["k"])
+            matches_k = k >= 0 and k.quantize(Decimal("0.001"), rounding=ROUND_DOWN) in allowed
         except InvalidOperation:
-            k = None
-        if k is not None and k in allowed:
+            matches_k = False
+        if matches_k:
             left, right = match.span("suffix")
             lines[index] = line[:left] + line[right:]
             count += 1
@@ -757,6 +773,7 @@ class ByteScannerTests(unittest.TestCase):
         pieces = (
             b"G1 X1 Y2 F9000", b"G1 E0.0900", b"M9000", b"M900 S", b"M900 K0.0 L1000.0 M1.0",
             b"M900 K0.054 L1000 M10" + c, b"M900 K0.0540 L1000 M10" + c,
+            b"M900 K0.05433 L1000 M10" + c, b"M900 K0.05399 L1000 M10" + c,
             b"\tM900  K5.4e-2 L1000  M10" + c + b" ", b"M900 K0.056 L1000 M10" + c,
             b"M900 K0.054 L1000 M10", b"m900 k0.054 l1000 m10 ; x",
             b"; M900 K0.054 L1000 M10" + c, b"N1 M900 K0.054 L1000 M10" + c,
