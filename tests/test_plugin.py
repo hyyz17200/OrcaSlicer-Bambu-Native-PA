@@ -148,14 +148,41 @@ class PluginTests(unittest.TestCase):
             self.assertEqual(self.cap.execute(ctx)[0], "skipped")
             replace.assert_not_called()
 
-    def test_config_precision_enabled_values_and_bom(self):
+    def test_config_precision_and_bom(self):
         first = b"\xef\xbb\xbf\tM900  K0.05432\tL1000  M10  " + self.comment + b"\r\n"
-        other = (b"M900 K0.054321 L1000 M10 " + self.comment + b"\r" +
-                 b"M900 K0.033 L1000 M10 " + self.comment)
-        self.path.write_bytes(first + other)
+        rest = b"M900 K0.054320 L1000 M10 " + self.comment + b"\rG90"
+        self.path.write_bytes(first + rest)
         ctx = Context(self.path, "Bambu Lab A1", enabled="1,0", k="0.054321,0.033")
         self.assertEqual(self.cap.execute(ctx)[0], "success")
-        self.assertEqual(self.path.read_bytes(), first.replace(b"\tL1000  M10", b"") + other)
+        self.assertEqual(self.path.read_bytes(),
+                         first.replace(b"\tL1000  M10", b"") + rest.replace(b" L1000 M10", b""))
+
+    def test_unexpected_k_skips_whole_plate(self):
+        for extra in (b"M900 K0.0541 L1000 M10 ",   # more digits than the config K
+                      b"M900 K0.033 L1000 M10 ",    # K of a filament with PA disabled
+                      b"M900 K0.056 L1000 M10 "):   # e.g. a Line/Tower test value
+            with self.subTest(extra=extra):
+                data = self.original + b"\n" + extra + self.comment + b"\n"
+                self.path.write_bytes(data)
+                ctx = Context(self.path, "Bambu Lab A1", enabled="1,0", k="0.054,0.033")
+                with patch.object(plugin.tempfile, "NamedTemporaryFile") as create_temp:
+                    status, msg = self.cap.execute(ctx)
+                    create_temp.assert_not_called()
+                self.assertEqual(status, "skipped")
+                self.assertIn("NOT modified", msg)
+                self.assertIn("line 8: " + extra.decode().strip(), msg)
+                self.assertEqual(self.path.read_bytes(), data)
+
+    def test_tower_like_k_sequence_skips_and_truncates_details(self):
+        tower = b"".join(b"M900 K0.0%02d L1000 M10 " % i + self.comment + b"\nG1 Z1\n"
+                         for i in range(0, 80, 5))
+        data = self.original + b"\n" + tower
+        self.path.write_bytes(data)
+        status, msg = self.cap.execute(Context(self.path, "Bambu Lab A1"))
+        self.assertEqual(status, "skipped")
+        self.assertIn("16 Orca PA command(s)", msg)  # K0.000 ... K0.075, none is 0.054
+        self.assertIn("... and 11 more", msg)
+        self.assertEqual(self.path.read_bytes(), data)
 
     def test_invalid_fixed_k_fails_without_writes(self):
         for k in (None, "no-value", "NaN", "inf", "-1"):
@@ -176,6 +203,7 @@ class PluginTests(unittest.TestCase):
     def test_pattern_marker_skips_whole_plate_before_writing(self):
         # Even a late marker takes precedence over a pending rewrite or error.
         data = (b"M900 K0.054 L1000 M10 " + self.comment + b"\r\nM900 K0.040\n"
+                b"M900 K0.03 L1000 M10 " + self.comment + b"\n"
                 b"; start pressure advance pattern for layer\r\n"
                 b"M900 K0.02 L1000 M10\n; end pressure advance pattern for layer")
         self.path.write_bytes(data)

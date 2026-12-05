@@ -4,7 +4,7 @@
 # [tool.orcaslicer.plugin]
 # name = "Bambu Native PA"
 # author = "hyyz17200"
-# description = "Converts fixed PA to native M900 K on Bambu presets (A1/P1 tested). Use K from Bambu Studio Flow Dynamics Calibration or the printer's filament panel. Orca PA test values are unsuitable. Skips Adaptive PA and marked Pattern tests. Disable for Line/Tower."
+# description = "Converts fixed PA to native M900 K on Bambu presets (A1/P1 tested). Use K from Bambu Studio Flow Dynamics Calibration or the printer's filament panel. Orca PA test values are unsuitable. Skips plates with Adaptive PA, Orca PA tests or any unexpected K."
 # version = "1.1.0"
 # ///
 #
@@ -50,7 +50,9 @@ If any configured filament has both PA and Adaptive PA enabled, the plugin
 skips the entire plate before opening the G-code.
 Either standalone PA Pattern layer marker causes the plugin to skip the
 entire file. Line and Tower use the ordinary PA writer and expose no
-reliable task identifier to this hook. Disable the plugin for those tests.
+reliable task identifier to this hook, but their test K values normally
+differ from the filament K, which skips the plate (see below). Disabling
+the plugin for those tests is still recommended.
 
 What it does NOT do
 -------------------
@@ -64,8 +66,9 @@ What it does NOT do
 Command selection
 -----------------
 Only the full Orca command with its standard override comment and an enabled
-filament's fixed K qualifies. Zero matches skip the plate, including on a
-second run. Template or calibration lines identical to the writer's output
+filament's fixed K qualifies. Conversion is all-or-nothing: if any command
+in that exact writer format carries another K, the whole plate is skipped
+unchanged. Zero matches skip the plate, including on a second run. Template or calibration lines identical to the writer's output
 can also qualify. The export hook provides no per-line source information.
 
 Runtime
@@ -111,6 +114,14 @@ PA_PATTERN_MARKERS = {
     "; start pressure advance pattern for layer",
     "; end pressure advance pattern for layer",
 }
+
+
+class SkipPlate(Exception):
+    """Expected reason to leave the whole plate unchanged.
+
+    Raised by rewrite_gcode() before anything is written and reported to
+    OrcaSlicer as a skipped result, not an error.
+    """
 
 
 class NativePAError(RuntimeError):
@@ -212,7 +223,13 @@ def enabled_k_values(ctx, enabled):
 
 
 def rewrite_gcode(path, allowed):
-    """Return the rewrite count, or None when an Orca Pattern marker is found."""
+    """Return the number of converted commands (0 leaves the file untouched).
+
+    Conversion is all-or-nothing. SkipPlate is raised, without writing, when
+    an Orca PA Pattern marker is found or when any writer-format command
+    carries a K that is not an enabled fixed-PA value. Converting only some
+    commands would leave linear and native PA mixed in one print.
+    """
     if not os.path.isfile(path):
         fail(f"G-code file does not exist: {path}")
 
@@ -228,21 +245,44 @@ def rewrite_gcode(path, allowed):
         fail(f"Unable to read G-code: {e}")
 
     matched_count = 0
+    unexpected = []
     for index, line in enumerate(lines):
         content = line.rstrip("\r\n")
         start = 1 if index == 0 and content.startswith("\ufeff") else 0
         if content[start:].strip() in PA_PATTERN_MARKERS:
-            return None
+            # Takes precedence over unexpected K values found earlier.
+            raise SkipPlate("skipped Orca PA Pattern calibration.")
         match = PA_PATTERN.fullmatch(content, start)
-        if match:
-            try:
-                k = Decimal(match["k"])
-            except InvalidOperation:
-                continue
-            if k in allowed:
-                left, right = match.span("suffix")
-                lines[index] = line[:left] + line[right:]
-                matched_count += 1
+        if not match:
+            continue
+        try:
+            k = Decimal(match["k"])
+        except InvalidOperation:
+            k = None
+        if k is not None and k in allowed:
+            # Only the in-memory copy changes; nothing is written unless
+            # the whole file passes.
+            left, right = match.span("suffix")
+            lines[index] = line[:left] + line[right:]
+            matched_count += 1
+        else:
+            # E.g. Orca PA Line/Tower values, a K for a filament with PA
+            # disabled, or a K written with more digits than Orca uses.
+            unexpected.append((index + 1, content[start:].strip()))
+
+    if unexpected:
+        details = "\n".join(
+            f"  line {line_no}: {text}" for line_no, text in unexpected[:5]
+        )
+        if len(unexpected) > 5:
+            details += f"\n  ... and {len(unexpected) - 5} more"
+        raise SkipPlate(
+            f"skipped plate: {len(unexpected)} Orca PA command(s) use a K that "
+            "is not set for any PA-enabled filament (e.g. an Orca PA Line or "
+            "Tower test). Converting only some commands would mix PA modes. "
+            "The G-code was NOT modified.\n"
+            f"{details}"
+        )
 
     if matched_count == 0:
         return 0
@@ -340,15 +380,13 @@ class BambuNativePACapability(orca.slicing.SlicingPipelineCapabilityBase):
             if not any(enabled):
                 return orca.ExecutionResult.skipped(f"Bambu Native PA ({model}): PA disabled for all filaments.")
             count = rewrite_gcode(ctx.gcode_path, enabled_k_values(ctx, enabled))
+        except SkipPlate as exc:
+            return orca.ExecutionResult.skipped(f"Bambu Native PA ({model}): {exc}")
         except NativePAError as exc:
             return orca.ExecutionResult.failure(
                 orca.PluginResult.RecoverableError, str(exc)
             )
 
-        if count is None:
-            return orca.ExecutionResult.skipped(
-                f"Bambu Native PA ({model}): skipped Orca PA Pattern calibration."
-            )
         if count == 0:
             return orca.ExecutionResult.skipped(f"Bambu Native PA ({model}): 0 matching fixed PA commands.")
         return orca.ExecutionResult.success(

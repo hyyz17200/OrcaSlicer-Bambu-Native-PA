@@ -16,6 +16,8 @@ M900 K0.054 ; Override pressure advance value
 
 On Bambu Lab presets, the plugin checks each line for the complete `M900 K… L1000 M10` command, the exact trailing comment `; Override pressure advance value`, and a K matching a fixed-PA value enabled in the resolved slice configuration. Orca writes K to four significant digits, so the plugin rounds the configured value to that precision and compares the number on the line. It removes only the whitespace and parameters between K and the comment, preserving the original whitespace before the comment, the K spelling, and the line ending. A native startup command such as `M900 K0.040` passes through even when the filament K is also 0.040.
 
+**Conversion is all-or-nothing.** If any line in that exact writer format carries a K that does not match a PA-enabled filament (for example a PA Line or Tower test value, or the K of a filament whose PA is disabled), the plugin skips the whole plate and lists the offending lines. The file is left unchanged rather than mixing linear and native PA commands in one print.
+
 The plugin checks K against the enabled filament settings for the slice and deliberately skips per-line slot tracking. If two slots use the same K, an Orca fixed-PA command for either slot needs exactly the same edit. Removing `L1000 M10` changes the PA mode in place and preserves the K value and tool-change order.
 
 A rare false match is possible if a startup template or another script intends to use linear PA and emits the full `M900 K… L1000 M10` command with both an enabled K and Orca's exact `; Override pressure advance value` comment. The export hook has no record of who wrote that line, so the plugin would switch it to native PA too. Tracking the active slot would not establish its origin. No such collision appeared in the 89 official machine G-code templates checked or in G-code sliced from the A1, A1 mini, P2S and X1C sample projects. A custom template can use its own comment to keep an intentional linear PA command. If an earlier script removes Orca's comment from a genuine override, that line also passes through.
@@ -32,10 +34,16 @@ The maintainer's working explanation is that bare `M900 K…` gives Bambu's firm
 
 ## Orca PA calibration prints
 
-Orca's built-in PA tests have limited value for choosing a **Bambu-native K**. They remain useful when tuning Orca's own linear or Adaptive PA workflow. For those tests, use a process preset with this plugin disabled.
+Orca's built-in PA tests have limited value for choosing a **Bambu-native K**. They remain useful when tuning Orca's own linear or Adaptive PA workflow.
+
+> [!TIP]
+> **Recommended: slice Orca's PA Pattern, Line and Tower tests with a process preset that has this plugin disabled.** The post-processing hook does not tell the plugin which calibration mode is active. The detection below is a fallback for a forgotten setting, not a substitute for disabling the plugin.
+
+If the plugin is left enabled, the test is still left unconverted in practice, and the plugin reports a skipped plate:
 
 - **Pattern** — If either of Orca's standalone `; start pressure advance pattern for layer` or `; end pressure advance pattern for layer` comments is present, the plugin skips the entire plate, including startup G-code before the marker. Detection depends on those comments surviving any earlier post-processing. [Orca Pattern generator](https://github.com/OrcaSlicer/OrcaSlicer/blob/cb660ecfa5cd3913dcda7a73f892801bf3359d31/src/libslic3r/calib.cpp#L847-L859)
-- **Line and Tower** — **Disable the plugin before slicing either test.** Both use the same PA command writer as ordinary printing, and the post-processing hook does not expose the calibration mode. With the plugin enabled, matching test commands can be rewritten. [Line generator](https://github.com/OrcaSlicer/OrcaSlicer/blob/cb660ecfa5cd3913dcda7a73f892801bf3359d31/src/libslic3r/calib.cpp#L748-L778) · [Tower generator](https://github.com/OrcaSlicer/OrcaSlicer/blob/cb660ecfa5cd3913dcda7a73f892801bf3359d31/src/libslic3r/GCode.cpp#L6803-L6809)
+- **Line and Tower** — Both use the same PA command writer as ordinary printing, so their commands look like regular fixed-PA overrides. Each line or layer sets a different K, however, and at least one of them normally differs from every PA-enabled filament K. The all-or-nothing rule then skips the whole plate and lists those commands, so the test prints with Orca's original linear commands. [Line generator](https://github.com/OrcaSlicer/OrcaSlicer/blob/cb660ecfa5cd3913dcda7a73f892801bf3359d31/src/libslic3r/calib.cpp#L748-L778) · [Tower generator](https://github.com/OrcaSlicer/OrcaSlicer/blob/cb660ecfa5cd3913dcda7a73f892801bf3359d31/src/libslic3r/GCode.cpp#L6803-L6809)
+- **Remaining edge case** — If every K in a Line or Tower test equals a PA-enabled filament K, for example a range that collapses to a single value equal to the filament K, the file cannot be told apart from an ordinary print and is converted in full. The print then uses native PA consistently, without mixing modes, but the test no longer measures Orca's linear PA. Disabling the plugin avoids this case. [Line generator](https://github.com/OrcaSlicer/OrcaSlicer/blob/cb660ecfa5cd3913dcda7a73f892801bf3359d31/src/libslic3r/calib.cpp#L748-L778) · [Tower generator](https://github.com/OrcaSlicer/OrcaSlicer/blob/cb660ecfa5cd3913dcda7a73f892801bf3359d31/src/libslic3r/GCode.cpp#L6803-L6809)
 
 ## Compatibility
 
@@ -57,7 +65,7 @@ Local updates: if replacing an earlier local installation named `bambu_native_pa
 ## Safety and behavior
 
 - Only runs at `psGCodePostProcess`; the preview before export may not reflect the rewritten command text.
-- All other lines, including machine-specific startup and calibration commands that differ from the writer's signature, pass through byte-for-byte. Zero matches give a skipped result without replacing the file. A second run on a converted file also skips.
+- All other lines, including machine-specific startup and calibration commands that differ from the writer's signature, pass through byte-for-byte. Zero matches, or any writer-format command with an unexpected K, give a skipped result without replacing the file. A second run on a converted file also skips.
 - Writes only after validation, using a temporary file in the same folder and atomic replacement. The original file's permission bits are preserved.
 - No network access, subprocesses, or external Python dependencies.
 - Inspect new firmware/model combinations before use. This project is independent of Bambu Lab and OrcaSlicer.
