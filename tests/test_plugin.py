@@ -7,6 +7,7 @@ import re
 import stat
 import sys
 import tempfile
+import threading
 import tracemalloc
 import types
 import unittest
@@ -31,6 +32,15 @@ class Result:
 
 
 POST_PROCESS = object()
+NOTIFICATIONS = []  # (level, text) passed to orca.host.ui.push_notification()
+FAKE_HOST = types.SimpleNamespace(
+    ui=types.SimpleNamespace(
+        NotificationLevel=types.SimpleNamespace(
+            RegularNotificationLevel="regular", WarningNotificationLevel="warning"),
+        push_notification=lambda level, text: NOTIFICATIONS.append((level, text)),
+    ),
+    model=lambda: types.SimpleNamespace(current_plate_index=lambda: 0),
+)
 FAKE_ORCA = types.SimpleNamespace(
     slicing=types.SimpleNamespace(
         Step=types.SimpleNamespace(psGCodePostProcess=POST_PROCESS),
@@ -38,6 +48,13 @@ FAKE_ORCA = types.SimpleNamespace(
     ),
     ExecutionResult=Result,
     PluginResult=types.SimpleNamespace(RecoverableError="error"),
+    LifecycleEvent=types.SimpleNamespace(SlicingJobComplete="complete", SliceStarted="started",
+                                         GCodeExportStarted="export", GCodeExportFinished="exported",
+                                         PlateSelected="plate", NewProject="new project",
+                                         ProjectOpened="project opened",
+                                         ProjectClosed="project closed"),
+    LifecycleEvtCode=types.SimpleNamespace(Ok="ok", Error="error", Warn="warn"),
+    host=FAKE_HOST,
     plugin=lambda cls: cls,
     base=object,
     register_capability=lambda cls: None,
@@ -50,8 +67,13 @@ with patch.dict(sys.modules, {"orca": FAKE_ORCA}):
 
 
 class Context:
-    def __init__(self, path, model, step=POST_PROCESS, *, adaptive="0", enabled="1", k="0.054"):
+    # Defaults describe OrcaSlicer's in-place run for a Bambu Lab plate:
+    # host "File" and output_name equal to the working G-code path.
+    def __init__(self, path, model, step=POST_PROCESS, *, adaptive="0", enabled="1", k="0.054",
+                 output_name=None):
         self.gcode_path = str(path)
+        self.host = "File"
+        self.output_name = str(path) if output_name is None else output_name
         self.model = model
         self.step = step
         self.adaptive = adaptive
@@ -75,6 +97,8 @@ class PluginTests(unittest.TestCase):
         self.path = Path(self.temp.name) / "plate.gcode"
         self.path.write_bytes(self.original)
         self.cap = plugin.BambuNativePACapability()
+        plugin._pending.clear()
+        NOTIFICATIONS.clear()
 
     def test_bambu_models_and_exact_bytes(self):
         for model in ("Bambu Lab A1", "Bambu Lab P1S", "Bambu Lab P1P", "Bambu Lab X1 Carbon", "Bambu Lab P2S"):
@@ -224,7 +248,7 @@ class PluginTests(unittest.TestCase):
         with patch.object(plugin.tempfile, "NamedTemporaryFile") as create_temp:
             status, message = self.cap.execute(Context(self.path, "Bambu Lab A1"))
             self.assertEqual(status, "skipped")
-            self.assertIn("0 matching", message)
+            self.assertIn("No Orca fixed PA command found.", message)
             create_temp.assert_not_called()
         self.assertEqual(self.path.read_bytes(), data)
 
@@ -307,7 +331,7 @@ class PluginTests(unittest.TestCase):
             status, msg = self.cap.execute(Context(self.path, "Bambu Lab A1"))
             create_temp.assert_not_called()
         self.assertEqual(status, "skipped")
-        self.assertIn("0 matching", msg)
+        self.assertIn("No exact Orca PA command", msg)
         self.assertIn(b"\\udcff", msg.encode("utf-8"))
         self.assertEqual(self.path.read_bytes(), data)
 
@@ -321,7 +345,6 @@ class PluginTests(unittest.TestCase):
                 self.path.write_bytes(data)
                 status, msg = self.cap.execute(Context(self.path, "Bambu Lab A1"))
                 self.assertEqual(status, "skipped")
-                self.assertIn("0 matching", msg)
                 self.assertIn("NOT modified", msg)
                 if expect_near:
                     self.assertIn("3 line(s) look like Orca's PA command", msg)
@@ -407,13 +430,244 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(list(Path(self.temp.name).iterdir()), [self.path])
 
 
+def on_worker_thread(fn, *args):
+    """Call fn(*args) on another thread, as OrcaSlicer's slicing jobs do."""
+    outcome = {}
+
+    def run():
+        try:
+            outcome["value"] = fn(*args)
+        except BaseException as exc:  # re-raised on the calling thread
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join()
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
+def plate_model(index):
+    """Fake orca.host.model factory whose selected plate is `index`."""
+    return lambda: types.SimpleNamespace(current_plate_index=lambda: index)
+
+
+class NotificationTests(unittest.TestCase):
+    """execute() records the result; SlicingJobComplete shows it once."""
+
+    comment = PluginTests.comment
+    pa = b"M900 K0.054 L1000 M10 " + PluginTests.comment + b"\n"
+    odd_k = b"M900 K0.056 L1000 M10 " + PluginTests.comment + b"\n"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "plate.gcode"
+        self.cap = plugin.BambuNativePACapability()
+        plugin._pending.clear()
+        plugin._plate_changed[0] = False
+        NOTIFICATIONS.clear()
+
+    def run_plate(self, data, model="Bambu Lab A1", **config):
+        """Run the plugin on the slicing worker thread."""
+        self.path.write_bytes(data)
+        return on_worker_thread(self.cap.execute, Context(self.path, model, **config))
+
+    def complete(self, code="ok", event="complete", index=-1):
+        self.cap.on_lifecycle_event(event, types.SimpleNamespace(code=code, index=index))
+
+    def test_result_is_shown_once_when_the_job_completes(self):
+        self.assertEqual(self.run_plate(self.pa * 2)[0], "success")
+        self.assertEqual(NOTIFICATIONS, [])  # never from the slicing worker thread
+        self.complete()
+        self.assertEqual(NOTIFICATIONS, [
+            ("regular", "Bambu Native PA, plate 1: converted 2 command(s) to native M900 K.")])
+        # Exporting the sliced plate is a new job without a new run.
+        self.complete()
+        self.assertEqual(len(NOTIFICATIONS), 1)
+
+    def test_level_follows_the_outcome(self):
+        cases = (
+            ("converted", self.pa, {}, "regular", ("converted 1 command(s)",)),
+            ("adaptive", self.pa, {"adaptive": "1"}, "regular",
+             ("G-code NOT modified. Adaptive PA is enabled.",)),
+            ("PA off", self.pa, {"enabled": "0"}, "regular",
+             ("G-code NOT modified. PA is disabled for all filaments.",)),
+            ("pattern", self.pa + b"; start pressure advance pattern for layer\n", {}, "regular",
+             ("G-code NOT modified. Orca PA Pattern test detected.",)),
+            ("no match", b"G90\nM900 K0.054\n", {}, "regular",
+             ("G-code NOT modified. No Orca fixed PA command found.",)),
+            ("unexpected K", self.pa + self.odd_k, {}, "warning",
+             ("G-code NOT modified. 1 Orca PA command(s) use a K",
+              "\n  line 2: M900 K0.056 L1000 M10")),
+            ("near miss", b"G90\nM900 K0.054 L1000 M10 ; Override PA\n", {}, "warning",
+             ("G-code NOT modified. No exact Orca PA command, but 1 line(s)",
+              "\n  line 2: M900 K0.054 L1000 M10 ; Override PA")),
+            ("converted and near miss", self.pa + b"M900 K0.054 L1000 M10 ; Override PA\n", {},
+             "warning",
+             ("converted 1 command(s) to native M900 K. 1 other line(s) look like Orca's PA "
+              "command in another format and were left unchanged.",
+              "\n  line 2: M900 K0.054 L1000 M10 ; Override PA")),
+        )
+        for name, data, config, level, texts in cases:
+            with self.subTest(name):
+                NOTIFICATIONS.clear()
+                self.run_plate(data, **config)
+                self.complete()
+                self.assertEqual(len(NOTIFICATIONS), 1)
+                self.assertEqual(NOTIFICATIONS[0][0], level)
+                for text in texts:
+                    self.assertIn(text, NOTIFICATIONS[0][1])
+
+    def test_failed_run_leaves_only_orcas_error(self):
+        self.run_plate(self.pa)
+        self.assertEqual(self.run_plate(self.pa, model="Prusa MK4")[0], "error")
+        self.complete()
+        self.assertEqual(NOTIFICATIONS, [])
+
+    def test_unexpected_exception_leaves_no_result(self):
+        self.run_plate(self.pa)
+        with patch.object(plugin, "rewrite_gcode", side_effect=RuntimeError("bug")):
+            with self.assertRaises(RuntimeError):
+                self.run_plate(self.pa)
+        self.complete()
+        self.assertEqual(NOTIFICATIONS, [])
+
+    def test_failed_or_cancelled_job_drops_the_result(self):
+        for code in ("error", "warn"):
+            with self.subTest(code=code):
+                self.run_plate(self.pa)
+                self.complete(code)
+                self.complete()
+                self.assertEqual(NOTIFICATIONS, [])
+
+    def test_converted_file_keeps_near_miss_lines(self):
+        near = b"M900 K0.054 L1000 M10 ; Override PA\n"
+        status, msg = self.run_plate(self.pa + near)
+        self.assertEqual(status, "success")
+        self.assertIn("1 other line(s) look like", msg)
+        self.assertEqual(self.path.read_bytes(),
+                         self.pa.replace(b" L1000 M10", b"") + near)
+
+    def test_other_events_and_steps_keep_the_result(self):
+        self.run_plate(self.pa)
+        self.complete(event="exported")
+        self.cap.execute(types.SimpleNamespace(step=object()))
+        self.assertEqual(NOTIFICATIONS, [])
+        self.complete()
+        self.assertEqual(len(NOTIFICATIONS), 1)
+
+    def test_new_slice_or_export_drops_a_result_left_by_a_cancelled_job(self):
+        # Orca cancels some jobs internally without a completion event.
+        for event in ("started", "export"):
+            with self.subTest(event=event):
+                self.run_plate(self.pa)
+                self.complete(event=event)
+                self.complete()
+                self.assertEqual(NOTIFICATIONS, [])
+
+    def test_3mf_packing_run_is_only_logged(self):
+        # OrcaSlicer packs G-code into a 3MF on the UI thread (Python's main
+        # thread), outside any slicing job; the output name does not matter.
+        for output_name in ("C:/out/Plate 1.GCODE.3MF", "C:/out/renamed.gcode"):
+            with self.subTest(output_name=output_name):
+                self.path.write_bytes(self.pa)
+                status, msg = self.cap.execute(
+                    Context(self.path, "Bambu Lab A1", output_name=output_name))
+                self.assertEqual(status, "success")
+                self.assertIn("converted 1 command(s)", msg)
+                self.complete()
+                self.assertEqual(NOTIFICATIONS, [])
+        # A job's run is reported even if a script renamed its output to .3mf.
+        self.run_plate(self.pa, output_name="C:/out/Plate 1.gcode.3mf")
+        self.complete()
+        self.assertEqual(len(NOTIFICATIONS), 1)
+
+    def test_plate_number(self):
+        def no_plater():
+            raise RuntimeError("no plater")
+
+        cases = ((plate_model(2), "Bambu Native PA, plate 3: "),
+                 (plate_model(-1), "Bambu Native PA: "),
+                 (plate_model(None), "Bambu Native PA: "),
+                 (no_plater, "Bambu Native PA: "))
+        for case, (model, prefix) in enumerate(cases):
+            with self.subTest(case=case):
+                NOTIFICATIONS.clear()
+                self.run_plate(self.pa)
+                with patch.object(FAKE_HOST, "model", model):
+                    self.complete()
+                self.assertTrue(NOTIFICATIONS[0][1].startswith(prefix + "converted"), NOTIFICATIONS)
+
+    def test_plate_switch_during_the_job_discards_its_notification(self):
+        with patch.object(FAKE_HOST, "model", plate_model(1)):
+            # The selection changes after the worker recorded the result ...
+            self.complete(event="started")
+            self.run_plate(self.pa)
+            self.complete(event="plate", index=1)
+            self.complete()
+            # ... or before it, while the plate was still slicing.
+            self.complete(event="started")
+            self.complete(event="plate", index=1)
+            self.run_plate(self.pa)
+            self.complete()
+            self.assertEqual(NOTIFICATIONS, [])
+            # The next slice starts with a clean slate.
+            self.complete(event="started")
+            self.run_plate(self.pa)
+            self.complete()
+        self.assertEqual([text.split(":")[0] for _, text in NOTIFICATIONS],
+                         ["Bambu Native PA, plate 2"])
+
+    def test_project_change_during_the_job_discards_its_notification(self):
+        for event in ("new project", "project opened", "project closed"):
+            with self.subTest(event=event):
+                NOTIFICATIONS.clear()
+                # After the worker recorded the result ...
+                self.complete(event="started")
+                self.run_plate(self.pa)
+                self.complete(event=event)
+                self.complete()
+                # ... or before it.
+                self.complete(event="started")
+                self.complete(event=event)
+                self.run_plate(self.pa)
+                self.complete()
+                self.assertEqual(NOTIFICATIONS, [])
+                # The next slice is reported again.
+                self.complete(event="started")
+                self.run_plate(self.pa)
+                self.complete()
+                self.assertEqual(len(NOTIFICATIONS), 1)
+
+    def test_slice_all_reports_each_plate(self):
+        # Orca selects each plate, then slices it, then reports completion.
+        for index, data in enumerate((self.pa, self.pa + self.odd_k)):
+            self.complete(event="plate", index=index)
+            self.complete(event="started")
+            self.run_plate(data)
+            with patch.object(FAKE_HOST, "model", plate_model(index)):
+                self.complete()
+        self.assertEqual([(level, text.split(":")[0]) for level, text in NOTIFICATIONS],
+                         [("regular", "Bambu Native PA, plate 1"),
+                          ("warning", "Bambu Native PA, plate 2")])
+
+    def test_notification_text_is_utf8(self):
+        self.run_plate(b"M900 K0.054 L1000 M10 ; Override PA \xff\n")
+        self.complete()
+        self.assertEqual(NOTIFICATIONS[0][0], "warning")
+        self.assertIn(b"Override PA \\udcff", NOTIFICATIONS[0][1].encode("utf-8"))
+
+
 def reference_rewrite(data, allowed):
     """The previous line-by-line implementation, kept as a test oracle.
 
     Decodes the whole file, splits it with readlines(newline="") and checks
-    every line with str patterns. Returns ("ok", count, output_bytes) or
-    ("skip", message). find_edits() must give identical results, messages
-    included. Known, intended difference not exercised here: the near-miss
+    every line with str patterns. Returns ("ok", count, output_bytes,
+    near_miss_count, near_miss_details) or
+    ("skip", message, warning). find_edits() must give identical results,
+    messages and warning flag included. Known, intended difference not exercised here: the near-miss
     diagnostic now folds ASCII case only (e.g. not U+212A KELVIN SIGN).
     """
     pa = re.compile(
@@ -435,7 +689,8 @@ def reference_rewrite(data, allowed):
         content = line.rstrip("\r\n")
         start = 1 if index == 0 and content.startswith("﻿") else 0
         if content[start:].strip() in markers:
-            return ("skip", "skipped Orca PA Pattern calibration. The G-code was NOT modified.")
+            return ("skip", "Orca PA Pattern test detected. Disable this plugin for Orca PA tests.",
+                    False)
         match = pa.fullmatch(content, start)
         if not match:
             if near_pattern.match(content, start):
@@ -453,29 +708,42 @@ def reference_rewrite(data, allowed):
             unexpected.append((index + 1, content[start:].strip()))
     if unexpected:
         return ("skip",
-                f"skipped plate: {len(unexpected)} Orca PA command(s) use a K that "
-                "is not set for any PA-enabled filament (e.g. an Orca PA Line or "
-                "Tower test). Converting only some commands would mix PA modes. "
-                "The G-code was NOT modified.\n" + details(unexpected))
+                f"{len(unexpected)} Orca PA command(s) use a K that is not set for "
+                "any PA-enabled filament, e.g. in an Orca PA Line or Tower test. "
+                "Converting only some commands would mix PA modes.\n" + details(unexpected),
+                True)
     if count == 0:
         if near:
             return ("skip",
-                    f"0 matching fixed PA commands, but {len(near)} line(s) "
-                    "look like Orca's PA command without its exact format. Orca may "
-                    "have changed its PA output; check before relying on this plugin. "
-                    "The G-code was NOT modified.\n" + details(near))
-        return ("skip", "0 matching fixed PA commands. The G-code was NOT modified.")
-    return ("ok", count, "".join(lines).encode("utf-8", errors="surrogateescape"))
+                    f"No exact Orca PA command, but {len(near)} line(s) look "
+                    "like Orca's PA command in another format. Orca may have changed "
+                    "its PA output; check before relying on this plugin.\n" + details(near),
+                    True)
+        return ("skip", "No Orca fixed PA command found.", False)
+    return ("ok", count, "".join(lines).encode("utf-8", errors="surrogateescape"),
+            len(near), details(near) if near else "")
+
+
+def skip_kind(result):
+    """Name the outcome of a reference_rewrite()/plugin_rewrite() result."""
+    if result[0] == "ok":
+        return "ok"
+    message = result[1]
+    for prefix, kind in (("Orca PA Pattern", "pattern"), ("No exact", "near miss"),
+                         ("No Orca fixed", "no match")):
+        if message.startswith(prefix):
+            return kind
+    return "unexpected K"
 
 
 def plugin_rewrite(data, allowed):
     try:
-        edits = plugin.find_edits(data, allowed)
+        edits, near = plugin.find_edits(data, allowed)
     except plugin.SkipPlate as exc:
-        return ("skip", str(exc))
+        return ("skip", str(exc), exc.warning)
     out = io.BytesIO()
     plugin.write_edited(out, data, edits)
-    return ("ok", len(edits), out.getvalue())
+    return ("ok", len(edits), out.getvalue(), near.count, plugin.format_lines(data, near))
 
 
 class ByteScannerTests(unittest.TestCase):
@@ -518,17 +786,18 @@ class ByteScannerTests(unittest.TestCase):
             if rng.random() < 0.5:
                 data = data.rstrip(b"\r\n")                           # last line without a terminator
             expected = reference_rewrite(data, self.ALLOWED)
-            seen.add(expected[0] if expected[0] == "ok" else expected[1].split(" ", 2)[1])
+            seen.add(skip_kind(expected))
             self.assertEqual(plugin_rewrite(data, self.ALLOWED), expected, f"case {case}: {data!r}")
-        self.assertEqual(seen, {"ok", "Orca", "plate:", "matching"})  # every outcome exercised
+        # Every outcome exercised.
+        self.assertEqual(seen, {"ok", "pattern", "unexpected K", "near miss", "no match"})
 
     def test_line_numbers_with_cr_only_and_unterminated_last_line(self):
         data = (b"G90\rM900 K0.054 L1000 M10" + self.COMMENT +
                 b"\rG1 F9000\rM900 K0.056 L1000 M10" + self.COMMENT)
-        status, msg = plugin_rewrite(data, self.ALLOWED)
-        self.assertEqual(status, "skip")
+        status, msg, warning = plugin_rewrite(data, self.ALLOWED)
+        self.assertEqual((status, warning), ("skip", True))
         self.assertIn("line 4: M900 K0.056 L1000 M10 ; Override", msg)
-        status, count, out = plugin_rewrite(data.replace(b"K0.056", b"K0.054"), self.ALLOWED)
+        status, count, out, _, _ = plugin_rewrite(data.replace(b"K0.056", b"K0.054"), self.ALLOWED)
         self.assertEqual((status, count), ("ok", 2))
         self.assertEqual(out, data.replace(b"K0.056", b"K0.054").replace(b" L1000 M10", b""))
 
@@ -539,7 +808,7 @@ class ByteScannerTests(unittest.TestCase):
         ascii_k = b"m900 k0.054 l1000 m10 ; override pa"
         self.assertIn("line(s) look like", reference_rewrite(kelvin, self.ALLOWED)[1])
         self.assertEqual(plugin_rewrite(kelvin, self.ALLOWED),
-                         ("skip", "0 matching fixed PA commands. The G-code was NOT modified."))
+                         ("skip", "No Orca fixed PA command found.", False))
         self.assertIn("1 line(s) look like", plugin_rewrite(ascii_k, self.ALLOWED)[1])
 
     def test_diagnostics_keep_only_a_bounded_sample(self):
@@ -557,7 +826,7 @@ class ByteScannerTests(unittest.TestCase):
             with self.subTest(count_text=count_text):
                 tracemalloc.start()
                 try:
-                    status, msg = plugin_rewrite(data, self.ALLOWED)
+                    status, msg, _ = plugin_rewrite(data, self.ALLOWED)
                     peak = tracemalloc.get_traced_memory()[1]
                 finally:
                     tracemalloc.stop()
@@ -591,7 +860,7 @@ class ByteScannerTests(unittest.TestCase):
             with self.subTest(eol=eol):
                 data = self.CountingBytes(eol.join(block * 2000) + eol)
                 data.scanned = 0
-                edits = plugin.find_edits(data, self.ALLOWED)
+                edits, _ = plugin.find_edits(data, self.ALLOWED)
                 self.assertEqual(len(edits), 2000)
                 self.assertLess(data.scanned, 4 * len(data))
 

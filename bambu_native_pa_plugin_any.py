@@ -54,6 +54,16 @@ reliable task identifier to this hook, but their test K values normally
 differ from the filament K, which skips the plate (see below). Disabling
 the plugin for those tests is still recommended.
 
+Notifications
+-------------
+Results are shown as OrcaSlicer notifications once the slicing job reports
+completion. A change of selected plate or project discards the notification.
+A teal notification reports a conversion or an expected skip. An orange one
+stays open when a result needs attention, such as an unexpected K or lines
+resembling Orca's PA command in another format.
+Failures are returned to OrcaSlicer, which stops the operation and shows its
+own error. See record_result() and on_lifecycle_event().
+
 What it does NOT do
 -------------------
 * It does not convert, scale or recalculate K. The number Orca generated is
@@ -86,6 +96,7 @@ import orca
 import shutil
 import stat
 import tempfile
+import threading
 import time
 
 
@@ -139,9 +150,16 @@ LINE_END = re.compile(rb"[\r\n]")
 class SkipPlate(Exception):
     """Expected reason to leave the whole plate unchanged.
 
-    Raised by rewrite_gcode() before anything is written and reported to
-    OrcaSlicer as a skipped result, not an error.
+    Raised before anything is written and reported to OrcaSlicer as a
+    skipped result, not an error. `warning` marks a skip the user should
+    look at: the plate may be an ordinary print that silently keeps Orca's
+    linear PA. Other skips (Adaptive PA, PA off, a PA Pattern test, no Orca
+    PA command) are the expected outcome for that plate.
     """
+
+    def __init__(self, message, warning=False):
+        super().__init__(message)
+        self.warning = warning
 
 
 class NativePAError(RuntimeError):
@@ -308,13 +326,19 @@ def format_lines(data, sample):
 
 
 def find_edits(data, allowed):
-    """Return the (left, right) byte spans to delete, one per converted command.
+    """Return (edits, near_misses) for the whole G-code file.
+
+    `edits` holds the (left, right) byte spans to delete, one per converted
+    command. `near_misses` is a LineSample of lines that resemble Orca's PA
+    command in another format; they are never changed, but the caller warns
+    about them even when other commands were converted.
 
     `data` is the whole G-code file as bytes. Conversion is all-or-nothing:
     SkipPlate is raised when an Orca PA Pattern marker is found, when any
     writer-format command carries a K that is not an enabled fixed-PA value,
     or when no command qualifies. Converting only some commands would leave
-    linear and native PA mixed in one print.
+    linear and native PA mixed in one print. Messages state only the reason;
+    execute() adds that the G-code was not modified.
 
     Only lines that can matter are examined: lines containing the Pattern
     marker text, and lines containing "M900"/"m900". Every pattern needs one
@@ -331,7 +355,9 @@ def find_edits(data, allowed):
         if start == 0:
             start = bom
         if line_text(data, start, end) in PA_PATTERN_MARKERS:
-            raise SkipPlate("skipped Orca PA Pattern calibration. The G-code was NOT modified.")
+            # The test prints with Orca's own PA as intended: no warning.
+            raise SkipPlate("Orca PA Pattern test detected. "
+                            "Disable this plugin for Orca PA tests.")
         pos = floor = end
 
     # 2. Candidate PA lines. find(b"900") is much faster than a regex here;
@@ -369,25 +395,25 @@ def find_edits(data, allowed):
 
     if unexpected.count:
         raise SkipPlate(
-            f"skipped plate: {unexpected.count} Orca PA command(s) use a K that "
-            "is not set for any PA-enabled filament (e.g. an Orca PA Line or "
-            "Tower test). Converting only some commands would mix PA modes. "
-            "The G-code was NOT modified.\n"
-            f"{format_lines(data, unexpected)}"
+            f"{unexpected.count} Orca PA command(s) use a K that is not set for "
+            "any PA-enabled filament, e.g. in an Orca PA Line or Tower test. "
+            "Converting only some commands would mix PA modes.\n"
+            f"{format_lines(data, unexpected)}",
+            warning=True,
         )
 
     if not edits:
         if near_misses.count:
             raise SkipPlate(
-                f"0 matching fixed PA commands, but {near_misses.count} line(s) "
-                "look like Orca's PA command without its exact format. Orca may "
-                "have changed its PA output; check before relying on this plugin. "
-                "The G-code was NOT modified.\n"
-                f"{format_lines(data, near_misses)}"
+                f"No exact Orca PA command, but {near_misses.count} line(s) look "
+                "like Orca's PA command in another format. Orca may have changed "
+                "its PA output; check before relying on this plugin.\n"
+                f"{format_lines(data, near_misses)}",
+                warning=True,
             )
-        raise SkipPlate("0 matching fixed PA commands. The G-code was NOT modified.")
+        raise SkipPlate("No Orca fixed PA command found.")
 
-    return edits
+    return edits, near_misses
 
 
 def write_edited(out, data, edits):
@@ -405,7 +431,11 @@ def write_edited(out, data, edits):
 
 
 def rewrite_gcode(path, allowed):
-    """Rewrite the file and return the number of converted commands (>= 1).
+    """Rewrite the file and return (count, near_misses).
+
+    `count` is the number of converted commands (>= 1). `near_misses` is ""
+    or a message about lines that resemble Orca's PA command in another
+    format and were left unchanged.
 
     Raises SkipPlate (see find_edits()) or NativePAError without touching
     the file. The file is read once as raw bytes: memory use is about the
@@ -423,7 +453,15 @@ def rewrite_gcode(path, allowed):
     except Exception as e:
         fail(f"Unable to read G-code: {e}. The G-code was NOT modified.")
 
-    edits = find_edits(data, allowed)
+    edits, near_misses = find_edits(data, allowed)
+    near_text = ""
+    if near_misses.count:
+        near_text = (
+            f"{near_misses.count} other line(s) look like Orca's PA command in "
+            "another format and were left unchanged. Orca may have changed its "
+            "PA output; check this G-code.\n"
+            f"{format_lines(data, near_misses)}"
+        )
 
     # Atomic replacement:
     # write a temporary file first, then replace the original only after
@@ -504,16 +542,108 @@ def rewrite_gcode(path, allowed):
                 )
         fail(f"Unable to write modified G-code: {e}. The G-code was NOT modified.")
 
-    return len(edits)
+    return len(edits), near_text
+
+
+def safe_message(message):
+    # Orca's C++ API requires UTF-8, including for paths and excerpts.
+    return message.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
+# Notification levels, as orca.host.ui.NotificationLevel member names. Orca
+# derives the colour from the level; a plugin cannot choose a colour itself.
+#   Regular: teal accent, fades after about 10 s.
+#   Warning: orange accent and tinted background, stays open until closed.
+# A message box is deliberately not used: the completion event runs inside
+# Orca's own handler, where a modal dialog would hold up "Slice all" at every
+# plate until it is dismissed.
+NOTIFY_INFO = "RegularNotificationLevel"
+NOTIFY_WARNING = "WarningNotificationLevel"
+
+# Result of the last run, waiting for OrcaSlicer's SlicingJobComplete event.
+# execute() runs on the slicing worker thread, where calling orca.host.ui can
+# deadlock; the event arrives later on the UI thread. One slot is enough:
+# Orca reports a job complete before it starts the next one, and "Slice all"
+# reports each plate before slicing the next. Slice assignment and list.pop()
+# are single operations under the GIL, so neither thread sees a half-written
+# slot.
+#
+# OrcaSlicer 2.5.3 gives the completion event no job id. A job that Orca
+# cancels internally (e.g. after a setting change) posts no completion event,
+# so its result would wait for the next job. Every job that slices or exports
+# G-code fires SliceStarted or GCodeExportStarted before the plugin runs, and
+# both clear the slot. A later job that only reuses finished G-code (export or
+# upload of an already sliced plate) fires neither, so a result left by such
+# a cancelled job can still appear if the selected plate and project have
+# stayed the same; Orca gives a plugin no way to identify that job.
+_pending = []
+
+# Set when the selected plate or its project changes. Keep this set until
+# the next SliceStarted, since a selection change can arrive before the
+# worker records its result. Even a nameless toast could then be mistaken
+# for a result of the newly selected plate.
+_plate_changed = [False]
+
+
+def record_result(level, detail):
+    _pending[:] = [(level, detail)]
+
+
+def take_result():
+    """Return and clear the recorded (level, detail), or None if there is none."""
+    try:
+        return _pending.pop()
+    except IndexError:
+        return None
+
+
+def reported_when_job_completes():
+    """Whether OrcaSlicer fires SlicingJobComplete after this run.
+
+    OrcaSlicer 2.5.3 runs psGCodePostProcess on the slicing worker thread
+    when a Bambu Lab plate finishes slicing, and for other presets on G-code
+    export and upload; all of these belong to a slicing job. For other
+    presets it also runs while packing G-code into a 3MF, on the UI thread and
+    outside any job. A result recorded there would be shown at a later,
+    unrelated job, so it is only logged. OrcaSlicer initialises Python on the
+    UI thread, so that thread is Python's main thread; ctx.output_name is not
+    used because pre-processing scripts can rename it.
+    """
+    return threading.current_thread() is not threading.main_thread()
+
+
+def plate_label():
+    """Return ", plate N" for the plate Orca has selected, or "" if unknown.
+
+    Notifications are shown only if the selection was stable during the job.
+    "Slice all" selects the next plate after the completion event and before
+    that plate's SliceStarted event.
+    """
+    try:
+        index = orca.host.model().current_plate_index()
+    except Exception:
+        return ""
+    if not isinstance(index, int) or index < 0:
+        return ""
+    return f", plate {index + 1}"
+
+
+def show_result(level, detail):
+    ui = orca.host.ui
+    ui.push_notification(getattr(ui.NotificationLevel, level),
+                         safe_message(f"Bambu Native PA{plate_label()}: {detail}"))
 
 
 class BambuNativePACapability(orca.slicing.SlicingPipelineCapabilityBase):
     """Slicing pipeline capability that performs the rewrite.
 
     OrcaSlicer calls execute() at several pipeline steps; this capability
-    only acts at psGCodePostProcess, i.e. after the G-code file has been
-    written and before it is exported/sent. Because of that, the slicer's
-    G-code preview may still show the original "L1000 M10" text.
+    only acts at psGCodePostProcess. For Bambu Lab presets, OrcaSlicer 2.5.3
+    runs that step once when each plate finishes slicing, edits the plate's
+    G-code in place and reloads the preview from it; exporting, sending or
+    printing the plate afterwards reuses that file. For other presets it runs
+    on a copy for each export or upload, and the preview keeps the original
+    "L1000 M10" text.
     """
 
     def get_name(self):
@@ -526,9 +656,11 @@ class BambuNativePACapability(orca.slicing.SlicingPipelineCapabilityBase):
         if ctx.step != orca.slicing.Step.psGCodePostProcess:
             return orca.ExecutionResult.success()
 
-        def safe_message(message):
-            # Orca's C++ API requires UTF-8, including for paths and excerpts.
-            return message.encode("utf-8", errors="backslashreplace").decode("utf-8")
+        # Clear any earlier result first, so a failed run leaves only Orca's
+        # own error message.
+        notify = reported_when_job_completes()
+        if notify:
+            take_result()
 
         # Expected failures (NativePAError) are returned as a recoverable
         # error so OrcaSlicer can show the message to the user; the G-code is
@@ -540,25 +672,60 @@ class BambuNativePACapability(orca.slicing.SlicingPipelineCapabilityBase):
             adaptive = read_pa_flags(ctx, "adaptive_pressure_advance")
             if any(slot_value(enabled, i) and slot_value(adaptive, i)
                    for i in range(max(len(enabled), len(adaptive)))):
-                raise SkipPlate(
-                    "skipped plate because Adaptive PA is enabled. "
-                    "The G-code was NOT modified."
-                )
+                raise SkipPlate("Adaptive PA is enabled.")
             if not ctx.gcode_path:
                 fail("No G-code path was supplied by OrcaSlicer. The G-code was NOT modified.")
             if not any(enabled):
-                raise SkipPlate("PA disabled for all filaments. The G-code was NOT modified.")
-            count = rewrite_gcode(ctx.gcode_path, enabled_k_values(ctx, enabled))
+                raise SkipPlate("PA is disabled for all filaments.")
+            count, near_misses = rewrite_gcode(ctx.gcode_path, enabled_k_values(ctx, enabled))
         except SkipPlate as exc:
-            return orca.ExecutionResult.skipped(safe_message(f"Bambu Native PA ({model}): {exc}"))
+            detail = f"G-code NOT modified. {exc}"
+            if notify:
+                record_result(NOTIFY_WARNING if exc.warning else NOTIFY_INFO, detail)
+            return orca.ExecutionResult.skipped(safe_message(f"Bambu Native PA ({model}): {detail}"))
         except NativePAError as exc:
             return orca.ExecutionResult.failure(
                 orca.PluginResult.RecoverableError, safe_message(str(exc))
             )
 
-        return orca.ExecutionResult.success(
-            safe_message(f"Bambu Native PA ({model}): converted {count} command(s).")
-        )
+        detail = f"converted {count} command(s) to native M900 K."
+        if near_misses:
+            detail += f" {near_misses}"
+        if notify:
+            record_result(NOTIFY_WARNING if near_misses else NOTIFY_INFO, detail)
+        return orca.ExecutionResult.success(safe_message(f"Bambu Native PA ({model}): {detail}"))
+
+    def on_lifecycle_event(self, event, ctx):
+        """Show the recorded result once OrcaSlicer reports the job complete.
+
+        OrcaSlicer calls this on the UI thread, inside its own completion
+        handler, for every enabled plugin, whether or not the process preset
+        selects this one; a job that did not run the plugin finds no result.
+        Each result is shown at most once, so exporting an already sliced
+        plate (a new job without a new run) shows nothing. A failed or
+        cancelled job drops the result, since OrcaSlicer reports that outcome.
+
+        A new slice or G-code export drops any result left by a job that Orca
+        cancelled without a completion event. A plate or project change also
+        discards the notification, even if the worker records the result
+        after the change. A new slice can show its own notification.
+        """
+        events = orca.LifecycleEvent
+        if event == events.SlicingJobComplete:
+            result = take_result()
+            if result is not None and not _plate_changed[0] and ctx.code == orca.LifecycleEvtCode.Ok:
+                show_result(*result)
+        elif event == events.SliceStarted:
+            take_result()
+            _plate_changed[0] = False
+        elif event == events.GCodeExportStarted:
+            take_result()
+        elif event in (events.PlateSelected,
+                       getattr(events, "NewProject", None),
+                       getattr(events, "ProjectOpened", None),
+                       getattr(events, "ProjectClosed", None)):
+            _plate_changed[0] = True
+            take_result()
 
 
 # Plugin entry point. OrcaSlicer discovers the class decorated with
