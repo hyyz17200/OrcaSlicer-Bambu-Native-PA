@@ -1,10 +1,12 @@
 import importlib.util
+import json
 import os
 import stat
 import sys
 import tempfile
 import types
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -231,16 +233,51 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.cap.execute(Context(self.path, "Bambu Lab A1"))[0], "success")
         self.assertEqual(self.path.read_bytes(), mentions + self.converted)
 
+    def assert_error_unmodified(self, ctx, expected=None):
+        status, msg = self.cap.execute(ctx)
+        self.assertEqual(status, "error")
+        self.assertIn("The G-code was NOT modified.", msg)
+        if expected is not None:
+            self.assertEqual(self.path.read_bytes(), expected)
+        return msg
+
     def test_missing_gcode_path(self):
         ctx = Context(self.path, "Bambu Lab A1")
         ctx.gcode_path = None
-        self.assertEqual(self.cap.execute(ctx)[0], "error")
-        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assert_error_unmodified(ctx, self.original)
+
+    def test_nonexistent_gcode_file(self):
+        ctx = Context(Path(self.temp.name) / "missing.gcode", "Bambu Lab A1")
+        self.assertIn("does not exist", self.assert_error_unmodified(ctx, self.original))
+
+    def test_unreadable_gcode_file(self):
+        data = b"; \xb2\xe2\xca\xd4\n" + self.original
+        self.path.write_bytes(data)
+        msg = self.assert_error_unmodified(Context(self.path, "Bambu Lab A1"), data)
+        self.assertIn("Unable to read G-code", msg)
+
+    def test_near_miss_commands_are_reported_when_nothing_matches(self):
+        near = (b"M900 K0.054 L1000 M10\n"
+                b"M900 K0.054 L1000 M10 ; Override PA\n"
+                b"m900 k0.054 l1000 m10 ; override pressure advance value\n")
+        startup = b"M900 K0.0 L1000.0 M1.0\nM900 L1000.0 M1.0\nM900 K0.040\nM900 K0.054 L1000 M100\n"
+        for data, expect_near in ((startup + near, True), (startup, False)):
+            with self.subTest(expect_near=expect_near):
+                self.path.write_bytes(data)
+                status, msg = self.cap.execute(Context(self.path, "Bambu Lab A1"))
+                self.assertEqual(status, "skipped")
+                self.assertIn("0 matching", msg)
+                self.assertIn("NOT modified", msg)
+                if expect_near:
+                    self.assertIn("3 line(s) look like Orca's PA command", msg)
+                    self.assertIn("line 5: M900 K0.054 L1000 M10", msg)
+                else:
+                    self.assertNotIn("look like", msg)
+                self.assertEqual(self.path.read_bytes(), data)
 
     def test_atomic_replace_failure(self):
         with patch.object(plugin.os, "replace", side_effect=OSError("Test failure")):
-            self.assertEqual(self.cap.execute(Context(self.path, "Bambu Lab A1"))[0], "error")
-        self.assertEqual(self.path.read_bytes(), self.original)
+            self.assert_error_unmodified(Context(self.path, "Bambu Lab A1"), self.original)
         self.assertEqual(list(Path(self.temp.name).iterdir()), [self.path])
 
     @unittest.skipIf(os.name == "nt", "POSIX permission bits only")
@@ -252,9 +289,55 @@ class PluginTests(unittest.TestCase):
 
     def test_copymode_failure_leaves_file_unchanged(self):
         with patch.object(plugin.shutil, "copymode", side_effect=OSError("Test failure")):
-            self.assertEqual(self.cap.execute(Context(self.path, "Bambu Lab A1"))[0], "error")
-        self.assertEqual(self.path.read_bytes(), self.original)
+            self.assert_error_unmodified(Context(self.path, "Bambu Lab A1"), self.original)
         self.assertEqual(list(Path(self.temp.name).iterdir()), [self.path])
+
+
+SAMPLES = Path(__file__).resolve().parent / "3mf_sample"
+
+
+class SampleProjectTests(unittest.TestCase):
+    """Run the plugin with the real printer start G-code and filament
+    settings stored in the sample projects (A1, A1 mini, P2S, X1C).
+
+    The projects contain no sliced G-code, so each test builds a file from
+    the raw machine_start_gcode template plus one Orca PA override line per
+    PA-enabled filament K. Every startup M900 form must pass through
+    byte-for-byte while the Orca lines are converted.
+    """
+
+    def test_sample_projects(self):
+        samples = sorted(SAMPLES.glob("*.3mf"))
+        self.assertTrue(samples, f"no sample projects in {SAMPLES}")
+        for sample in samples:
+            with self.subTest(sample=sample.name):
+                with zipfile.ZipFile(sample) as archive:
+                    cfg = json.loads(archive.read("Metadata/project_settings.config"))
+                values = {key: ",".join(cfg[key]) for key in
+                          ("enable_pressure_advance", "adaptive_pressure_advance", "pressure_advance")}
+                enabled = cfg["enable_pressure_advance"]
+                ks = cfg["pressure_advance"]
+                orca_ks = sorted({format(float(ks[i] if i < len(ks) else ks[0]), ".4g")
+                                  for i, flag in enumerate(enabled) if flag == "1"})
+                self.assertTrue(orca_ks)
+
+                start = "\n".join(cfg["machine_start_gcode"]) if isinstance(
+                    cfg["machine_start_gcode"], list) else cfg["machine_start_gcode"]
+                start_bytes = start.encode("utf-8") + b"\n"
+                pa = b"".join(b"M900 K" + k.encode() + b" L1000 M10 ; Override pressure advance value\n"
+                              for k in orca_ks)
+                with tempfile.TemporaryDirectory() as temp:
+                    path = Path(temp) / "plate.gcode"
+                    path.write_bytes(start_bytes + pa + b"G1 X10\n")
+                    ctx = Context(path, cfg["printer_model"],
+                                  adaptive=values["adaptive_pressure_advance"],
+                                  enabled=values["enable_pressure_advance"],
+                                  k=values["pressure_advance"])
+                    status, msg = plugin.BambuNativePACapability().execute(ctx)
+                    self.assertEqual(status, "success", msg)
+                    self.assertIn(f"converted {len(orca_ks)}", msg)
+                    self.assertEqual(path.read_bytes(),
+                                     start_bytes + pa.replace(b" L1000 M10", b"") + b"G1 X10\n")
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@
 # [tool.orcaslicer.plugin]
 # name = "Bambu Native PA"
 # author = "hyyz17200"
-# description = "Converts fixed PA to native M900 K on Bambu presets (A1/P1 tested). Use K from Bambu Studio Flow Dynamics Calibration or the printer's filament panel. Orca PA test values are unsuitable. Skips plates with Adaptive PA, Orca PA tests or any unexpected K."
+# description = "Rewrites Orca's fixed PA to native Bambu M900 K (A1/P1 tested). Use K from Bambu Flow Dynamics Calibration. Disable for Orca PA tests."
 # version = "1.1.0"
 # ///
 #
@@ -106,6 +106,16 @@ import tempfile
 PA_PATTERN = re.compile(
     r"[ \t]*M900[ \t]+K(?P<k>[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)"
     r"(?P<suffix>[ \t]+L1000[ \t]+M10)[ \t]*; Override pressure advance value[ \t]*"
+)
+
+# Diagnostics only, never used to rewrite: a line that starts like Orca's
+# command ("M900 K... L1000 M10") but is not an exact PA_PATTERN match, e.g.
+# with a different or missing comment. Reported when nothing was converted so
+# a change in Orca's output format is visible. Startup forms such as
+# "M900 K0.0 L1000.0 M1.0" do not count.
+PA_NEAR_MISS_PATTERN = re.compile(
+    r"[ \t]*M900[ \t]+K[^ \t;]+[ \t]+L1000[ \t]+M10(?![0-9.])",
+    re.IGNORECASE,
 )
 
 # CalibPressureAdvancePattern::generate_custom_gcodes() writes these comments
@@ -222,16 +232,25 @@ def enabled_k_values(ctx, enabled):
     return allowed
 
 
+def format_lines(entries, limit=5):
+    """Format (line_number, text) pairs for a user-facing message."""
+    details = "\n".join(f"  line {line_no}: {text}" for line_no, text in entries[:limit])
+    if len(entries) > limit:
+        details += f"\n  ... and {len(entries) - limit} more"
+    return details
+
+
 def rewrite_gcode(path, allowed):
-    """Return the number of converted commands (0 leaves the file untouched).
+    """Rewrite the file and return the number of converted commands (>= 1).
 
     Conversion is all-or-nothing. SkipPlate is raised, without writing, when
-    an Orca PA Pattern marker is found or when any writer-format command
-    carries a K that is not an enabled fixed-PA value. Converting only some
-    commands would leave linear and native PA mixed in one print.
+    an Orca PA Pattern marker is found, when any writer-format command
+    carries a K that is not an enabled fixed-PA value, or when no command
+    qualifies. Converting only some commands would leave linear and native
+    PA mixed in one print.
     """
     if not os.path.isfile(path):
-        fail(f"G-code file does not exist: {path}")
+        fail(f"G-code file does not exist: {path}. The G-code was NOT modified.")
 
     # newline="" disables universal-newline translation: readlines() still
     # splits on "\r\n", "\n" and "\r", but each line keeps its original
@@ -242,18 +261,21 @@ def rewrite_gcode(path, allowed):
         with open(path, "r", encoding="utf-8", newline="") as f:
             lines = f.readlines()
     except Exception as e:
-        fail(f"Unable to read G-code: {e}")
+        fail(f"Unable to read G-code: {e}. The G-code was NOT modified.")
 
     matched_count = 0
     unexpected = []
+    near_misses = []
     for index, line in enumerate(lines):
         content = line.rstrip("\r\n")
         start = 1 if index == 0 and content.startswith("\ufeff") else 0
         if content[start:].strip() in PA_PATTERN_MARKERS:
             # Takes precedence over unexpected K values found earlier.
-            raise SkipPlate("skipped Orca PA Pattern calibration.")
+            raise SkipPlate("skipped Orca PA Pattern calibration. The G-code was NOT modified.")
         match = PA_PATTERN.fullmatch(content, start)
         if not match:
+            if PA_NEAR_MISS_PATTERN.match(content, start):
+                near_misses.append((index + 1, content[start:].strip()))
             continue
         try:
             k = Decimal(match["k"])
@@ -271,21 +293,24 @@ def rewrite_gcode(path, allowed):
             unexpected.append((index + 1, content[start:].strip()))
 
     if unexpected:
-        details = "\n".join(
-            f"  line {line_no}: {text}" for line_no, text in unexpected[:5]
-        )
-        if len(unexpected) > 5:
-            details += f"\n  ... and {len(unexpected) - 5} more"
         raise SkipPlate(
             f"skipped plate: {len(unexpected)} Orca PA command(s) use a K that "
             "is not set for any PA-enabled filament (e.g. an Orca PA Line or "
             "Tower test). Converting only some commands would mix PA modes. "
             "The G-code was NOT modified.\n"
-            f"{details}"
+            f"{format_lines(unexpected)}"
         )
 
     if matched_count == 0:
-        return 0
+        if near_misses:
+            raise SkipPlate(
+                f"0 matching fixed PA commands, but {len(near_misses)} line(s) "
+                "look like Orca's PA command without its exact format. Orca may "
+                "have changed its PA output; check before relying on this plugin. "
+                "The G-code was NOT modified.\n"
+                f"{format_lines(near_misses)}"
+            )
+        raise SkipPlate("0 matching fixed PA commands. The G-code was NOT modified.")
 
     # Atomic replacement:
     # write a temporary file first, then replace the original only after
@@ -338,7 +363,9 @@ def rewrite_gcode(path, allowed):
             except Exception:
                 pass
 
-        fail(f"Unable to write modified G-code: {e}")
+        # Any failure here happens before or inside os.replace(), which
+        # either swaps the whole file or leaves the original in place.
+        fail(f"Unable to write modified G-code: {e}. The G-code was NOT modified.")
 
     return matched_count
 
@@ -373,12 +400,16 @@ class BambuNativePACapability(orca.slicing.SlicingPipelineCapabilityBase):
             if any(slot_value(enabled, i) and slot_value(adaptive, i)
                    for i in range(max(len(enabled), len(adaptive)))):
                 return orca.ExecutionResult.skipped(
-                    f"Bambu Native PA ({model}): skipped plate because Adaptive PA is enabled."
+                    f"Bambu Native PA ({model}): skipped plate because Adaptive PA is enabled. "
+                    "The G-code was NOT modified."
                 )
             if not ctx.gcode_path:
-                fail("No G-code path was supplied by OrcaSlicer.")
+                fail("No G-code path was supplied by OrcaSlicer. The G-code was NOT modified.")
             if not any(enabled):
-                return orca.ExecutionResult.skipped(f"Bambu Native PA ({model}): PA disabled for all filaments.")
+                return orca.ExecutionResult.skipped(
+                    f"Bambu Native PA ({model}): PA disabled for all filaments. "
+                    "The G-code was NOT modified."
+                )
             count = rewrite_gcode(ctx.gcode_path, enabled_k_values(ctx, enabled))
         except SkipPlate as exc:
             return orca.ExecutionResult.skipped(f"Bambu Native PA ({model}): {exc}")
@@ -387,8 +418,6 @@ class BambuNativePACapability(orca.slicing.SlicingPipelineCapabilityBase):
                 orca.PluginResult.RecoverableError, str(exc)
             )
 
-        if count == 0:
-            return orca.ExecutionResult.skipped(f"Bambu Native PA ({model}): 0 matching fixed PA commands.")
         return orca.ExecutionResult.success(
             f"Bambu Native PA ({model}): converted {count} command(s)."
         )

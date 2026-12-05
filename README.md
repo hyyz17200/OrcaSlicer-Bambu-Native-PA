@@ -65,7 +65,8 @@ Local updates: if replacing an earlier local installation named `bambu_native_pa
 ## Safety and behavior
 
 - Only runs at `psGCodePostProcess`; the preview before export may not reflect the rewritten command text.
-- All other lines, including machine-specific startup and calibration commands that differ from the writer's signature, pass through byte-for-byte. Zero matches, or any writer-format command with an unexpected K, give a skipped result without replacing the file. A second run on a converted file also skips.
+- All other lines, including machine-specific startup and calibration commands that differ from the writer's signature, pass through byte-for-byte. Zero matches, or any writer-format command with an unexpected K, give a skipped result without replacing the file. A second run on a converted file also skips. When nothing matches but some lines look like Orca's `M900 K… L1000 M10` command without its exact format (for example a changed comment), the skipped message lists them so a change in Orca's output is noticed.
+- Every error and skipped message states that the G-code was not modified.
 - Writes only after validation, using a temporary file in the same folder and atomic replacement. The original file's permission bits are preserved.
 - No network access, subprocesses, or external Python dependencies.
 - Inspect new firmware/model combinations before use. This project is independent of Bambu Lab and OrcaSlicer.
@@ -78,7 +79,7 @@ Run the standard-library tests from the repository root:
 python -m unittest discover -s tests -v
 ```
 
-Tests use a simulated `orca` module. They verify file conversion and failure behavior, not real OrcaSlicer or printer integration.
+Tests use a simulated `orca` module. They verify file conversion and failure behavior, not real OrcaSlicer or printer integration. The projects in `tests/3mf_sample` (A1, A1 mini, P2S, X1C) supply real machine start G-code and filament PA settings. The test checks that every startup `M900` form passes through unchanged while Orca's override lines are converted.
 
 For a release, update the version in the plugin's inline metadata, create a matching GitHub release tag (e.g. `v1.1.0`), and attach `bambu_native_pa_plugin_any.py`. The `_any.py` suffix is required for a universal Orca Cloud upload. Only the Python plugin file needs to be uploaded to Orca Cloud.
 
