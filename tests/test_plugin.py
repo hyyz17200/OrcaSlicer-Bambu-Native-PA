@@ -674,6 +674,25 @@ class NotificationTests(unittest.TestCase):
         self.assertEqual(NOTIFICATIONS[0][0], "warning")
         self.assertIn(b"Override PA \\udcff", NOTIFICATIONS[0][1].encode("utf-8"))
 
+    def test_long_warning_excerpt_preserves_command_and_line_number(self):
+        command = b"M900 K0.054 L1000 M10 ; Override PA "
+        data = self.pa + b" " * 1024 + command + b"\xff" + "打印".encode() * 4096 + b" END\n"
+        status, message = self.run_plate(data)
+        self.assertEqual(status, "success", message)
+        self.assertEqual(self.path.read_bytes(), self.pa.replace(b" L1000 M10", b"") + data[len(self.pa):])
+
+        self.complete()
+        self.assertEqual(len(NOTIFICATIONS), 1)
+        level, notification = NOTIFICATIONS[0]
+        self.assertEqual(level, "warning")
+        expected_start = command.decode("ascii") + "\\udcff打印"
+        for text in (message, notification):
+            with self.subTest(text=text.splitlines()[0]):
+                excerpt = text.split("\n  line 2: ", 1)[1]
+                self.assertTrue(excerpt.startswith(expected_start), excerpt)
+                self.assertTrue(excerpt.endswith("..."), excerpt)
+                self.assertLessEqual(len(excerpt), 240)
+
 
 def reference_rewrite(data, allowed):
     """A line-by-line implementation kept as a test oracle.
@@ -692,7 +711,13 @@ def reference_rewrite(data, allowed):
     markers = {"; start pressure advance pattern for layer", "; end pressure advance pattern for layer"}
 
     def details(entries):
-        text = "\n".join(f"  line {n}: {t}" for n, t in entries[:5])
+        excerpts = []
+        for n, line in entries[:5]:
+            line = line.encode("utf-8", errors="backslashreplace").decode("utf-8")
+            if len(line) > 240:
+                line = line[:237].rstrip() + "..."
+            excerpts.append(f"  line {n}: {line}")
+        text = "\n".join(excerpts)
         if len(entries) > 5:
             text += f"\n  ... and {len(entries) - 5} more"
         return text

@@ -158,6 +158,7 @@ PA_MARKER_NEEDLE = b"pressure advance pattern"
 
 UTF8_BOM = b"\xef\xbb\xbf"
 LINE_END = re.compile(rb"[\r\n]")
+LINE_INDENT = re.compile(rb"[ \t]*")
 K_COMPARISON_STEP = Decimal("0.001")
 
 
@@ -310,12 +311,12 @@ def line_number(data, line_start):
 
 
 def line_text(data, start, end):
-    # Message text only. surrogateescape keeps undecodable bytes visible;
-    # execute() escapes them before the message reaches Orca.
+    # Preserve undecodable bytes as surrogates for later escaping in messages.
     return data[start:end].decode("utf-8", errors="surrogateescape").strip()
 
 
 MESSAGE_LINE_LIMIT = 5
+MESSAGE_LINE_LENGTH = 240
 
 
 class LineSample:
@@ -336,10 +337,21 @@ class LineSample:
             self.spans.append((start, end))
 
 
+def line_excerpt(data, start, end):
+    start = LINE_INDENT.match(data, start, end).end()
+    # Decode only enough bytes for the excerpt, allowing four per UTF-8
+    # character. Apply the length limit after escaping invalid bytes.
+    excerpt_end = min(end, start + 4 * MESSAGE_LINE_LENGTH)
+    excerpt = safe_message(line_text(data, start, excerpt_end))
+    if excerpt_end < end or len(excerpt) > MESSAGE_LINE_LENGTH:
+        return excerpt[:MESSAGE_LINE_LENGTH - 3].rstrip() + "..."
+    return excerpt
+
+
 def format_lines(data, sample):
     """Format a LineSample for a user-facing message."""
     details = "\n".join(
-        f"  line {line_number(data, start)}: {line_text(data, start, end)}"
+        f"  line {line_number(data, start)}: {line_excerpt(data, start, end)}"
         for start, end in sample.spans
     )
     if sample.count > len(sample.spans):
